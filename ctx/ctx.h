@@ -50,10 +50,6 @@
 // 使用 V0.6 及以上版本的 coro_translater.py 作为翻译脚本则该宏可以获取返回值，也就是 co 对象指针，便于操作动态创建的对象
 #define _start_async(obj_ptr, func, ...)    _co_##func(NULL, obj_ptr, ##__VA_ARGS__)
 
-// 对转译后的函数进行声明可以使用此宏
-// 一般不需要手动声明，翻译脚本会创建好函数声明
-#define cof_define(func, ...)               struct coro_stu * _co_##func(struct coro_stu *father, struct coro_stu *co, ##__VA_ARGS__)
-
 
 // 协程对象
 // 也许应该叫协程控制块（CCB 说是
@@ -77,8 +73,6 @@ struct coro_stu {
     void *prv_data;                                         // 私有数据，包含参数、需要保存的局部变量以及返回值
 };
 
-struct _coval_wait_topic {uint8_t _coretval_;};
-
 // 初始化协程
 void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co));
 // 直接恢复 某协程 的执行，不关心父子关系，不建议用户调用
@@ -98,12 +92,12 @@ void _co_delay_ticks(struct coro_stu *father, struct coro_stu *co, TickType_t ti
 // 返回 1 代表等待事件超时
 uint8_t wait_topic(struct ltx_Topic_stu *topic, TickType_t time_out);       // *可以使用 _awiat/_await_static 调用
 void _co_wait_topic(struct coro_stu *father, struct coro_stu *co, struct ltx_Topic_stu *topic, TickType_t time_out);
-// #define __ctx_customize_retval_wait_topic(co)   (co->topic_wait_for == NULL ? 1 : 0);co->topic_wait_for = NULL
 #define __ctx_customize_retval_wait_topic(co)   (co->something ? 1 : 0); co->something = 0
 #define __ctx_customize_no_free_wait_topic
 
 
 // 内存相关函数都是弱定义，用户可替换为自己的实现。如果程序中全程没有使用到 _await 而是只使用 _await_static，那么可以不需要以下内容
+// (ctx 自带组件即便使用 _await 调用也不会产生动态分配)
 
 // 整个系统运行前调用一次，初始化内存池
 void ctx_mem_pool_init(void);

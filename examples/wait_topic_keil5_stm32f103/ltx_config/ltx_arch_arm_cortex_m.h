@@ -42,7 +42,6 @@
 
 // 空闲休眠相关配置
 #ifdef ltx_cfg_USE_IDLE_SLEEP
-    extern HANDLE g_hSemaphore;
     // 恢复调度器执行，默认为唤醒 cpu
     // 如果调度器跑在 rtos 的一个线程，那么可以设置为发送信号量
     #define _LTX_SET_SCHEDULE_FLAG()            __SEV()
