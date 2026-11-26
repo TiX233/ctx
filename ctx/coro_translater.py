@@ -18,6 +18,8 @@ C 无栈协程 _async 源到源翻译器
 2026年 9月06日: V0.9, 更新 V2.1 版本翻译模板新增规则，增加 __ctx_customize_xxx 宏开关的创建
 2026年 9月07日: V0.10, 更新 V2.2 翻译规则，增加多核下暂停标记位
 
+2026年11月26日: V0.11, 修复特定情况下错误识别变量
+
 用法: python coro_translater.py <input.c> [--line]
 输出：
   - <input.c>.coro.h   （结构体定义）
@@ -554,8 +556,15 @@ def analyze_scope(tokens, lbrace, rbrace, source, in_loop=False, parent_vars=Non
                     if m:
                         await_returns[m.group(1)] = j
 
+        previous_idx = idx - 1
+        while previous_idx > lbrace and tokens[previous_idx][0] in ('whitespace', 'comment_line', 'comment_block'):
+            previous_idx -= 1
+        is_statement_start = previous_idx == lbrace or tokens[previous_idx][1] in (';', '{', '}')
         decl_start = idx
-        vlist, idx = try_parse_declaration(tokens, idx, rbrace, source)
+        if is_statement_start:
+            vlist, idx = try_parse_declaration(tokens, idx, rbrace, source)
+        else:
+            vlist = None
         if vlist:
             decl_end = vlist[0]['decl_end']
             for v in vlist:
