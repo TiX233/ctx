@@ -87,7 +87,7 @@ _async void my_task1(void){
 
 需要电脑上有 python
 
-需要确保编译每个 c 文件前都会调用一次 `python coro_translater.py xxx.c`  
+需要确保编译每个 c 文件（或者每个用到 _async 的 c 文件）前都会调用一次 `python coro_translater.py xxx.c`  
 一般编译环境都会提供编译前钩子供执行命令
 
 另外，可以在命令最后加上 `--line` 参数，这样翻译结果会增加 `#line` 宏，所以运行翻译后的代码时，调试时会映射到您自己编写的代码上面。

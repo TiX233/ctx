@@ -122,7 +122,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
 
   // 运行调度器
-  ltx_Sys_scheduler();
+  ltx_Sys_scheduler(0);
   // 后续代码不会被运行
 
 

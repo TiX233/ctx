@@ -186,7 +186,7 @@ void PendSV_Handler(void)
 void SysTick_Handler(void)
 {
   /* USER CODE BEGIN SysTick_IRQn 0 */
-  ltx_Sys_tick_tack();
+  // ltx_Sys_tick_tack(); // v4 版本不再需要 ticktack，只需提供时间戳
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
