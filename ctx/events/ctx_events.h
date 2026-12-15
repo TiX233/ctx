@@ -2,11 +2,14 @@
  * @file ctx_events.h
  * @author realTiX
  * @brief ctx 配套 事件组 组件，可等待最多 30 个事件并设置超时时间。支持 事件与 以及 事件或；支持多生产者多消费者
- * @version 0.3
+ *        标志位触发后，任意一个消费者清除标志位不会影响其它消费者响应标志位，可以放心每个消费者等待标志位成功后都清除标志位
+ * @version 0.4
  * @date 2026-07-10 (0.1, 初步完成设计)
  *       2026-07-11 (0.2, 增加调用时立即判断一次事件位是否满足)
  * 
  *       2026-09-11 (0.3, 适配 ltx V4 与新版 ctx 翻译规则；事件组现在不再需要创建任务以及动态分配)
+ * 
+ *       2026-12-15 (0.4, 增加清除特定事件位功能)
  * 
  * @copyright Copyright (c) 2026, realTiX
  * @license Apache-2.0
@@ -17,6 +20,7 @@
 #define __CTX_EVENTS_H__
 
 #include "ltx.h"
+#include "ctx.h"
 
 typedef enum {
     CTX_EVENTS_TYPE_OR = 0,     // 事件或
@@ -44,8 +48,8 @@ void _co_ctx_wait_events(struct coro_stu *father, struct coro_stu *co,
 #define __ctx_customize_retval_ctx_wait_events(co)   ((co->something & 0x40000000) ? (co->something & (~0x40000000)) : co->something); co->something = 0
 #define __ctx_customize_no_free_ctx_wait_events
 
-// 重置事件组状态，会清除已经触发的事件位
-void ctx_Events_clear(struct ctx_events_stu *events);
+// 清除事件组特定事件位
+void ctx_Events_clear(struct ctx_events_stu *events, uint32_t e);
 
 // 事件组发布事件
 void ctx_Events_publish(struct ctx_events_stu *events, uint32_t events_publish);

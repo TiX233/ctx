@@ -1,5 +1,3 @@
-#include "ctx.h"
-
 #include "ctx_events.h"
 
 // 等待事件组，同步阻塞版本，使用 _await 关键字调用则会使用异步非阻塞版本
@@ -71,10 +69,10 @@ void _co_ctx_wait_events(struct coro_stu *father, struct coro_stu *co,
 }
 
 
-// 重置事件组状态，会清除已经等待的事件
-void ctx_Events_clear(struct ctx_events_stu *events){
+// 清除事件组特定事件
+void ctx_Events_clear(struct ctx_events_stu *events, uint32_t e){
     _LTX_CRITICAL_INTO();
-    events->events_now = 0;
+    events->events_now &= ~e;
     _LTX_CRITICAL_OUTO();
 }
 
