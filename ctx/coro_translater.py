@@ -105,6 +105,57 @@ def tokenize_c(source: str):
         yield ('other', ch, i, i + 1)
         i += 1
 
+
+def mask_non_code(source):
+    masked = list(source)
+    for token_type, _, start, end in tokenize_c(source):
+        if token_type in ('string', 'char', 'comment_line', 'comment_block'):
+            for idx in range(start, end):
+                if masked[idx] != '\n' and masked[idx] != '\r':
+                    masked[idx] = ' '
+    return ''.join(masked)
+
+
+def is_member_identifier(tokens, idx):
+    previous = idx - 1
+    while previous >= 0 and tokens[previous][0] in ('whitespace', 'comment_line', 'comment_block'):
+        previous -= 1
+    if previous >= 0 and tokens[previous][1] == '.':
+        return True
+    if previous >= 0 and tokens[previous][1] == '>':
+        previous -= 1
+        while previous >= 0 and tokens[previous][0] in ('whitespace', 'comment_line', 'comment_block'):
+            previous -= 1
+        return previous >= 0 and tokens[previous][1] == '-'
+    return False
+
+
+def rewrite_promoted_identifiers(expr, promoted_names):
+    if not expr or not promoted_names:
+        return expr
+
+    tokens = list(tokenize_c(expr))
+    replacements = []
+    for idx, token in enumerate(tokens):
+        if token[0] != 'identifier' or token[1] not in promoted_names:
+            continue
+        if is_member_identifier(tokens, idx):
+            continue
+
+        replacements.append((token[2], token[3], f"_prv_data->{token[1]}"))
+
+    if not replacements:
+        return expr
+
+    result = []
+    last_end = 0
+    for start, end, replacement in replacements:
+        result.append(expr[last_end:start])
+        result.append(replacement)
+        last_end = end
+    result.append(expr[last_end:])
+    return ''.join(result)
+
 # ================================================
 # 基础工具
 # ================================================
@@ -148,6 +199,44 @@ def skip_preprocessor_line(tokens, idx, end_idx):
         if t[0] == 'whitespace' and '\n' in t[1]:
             idx += 1
             break
+        idx += 1
+    return idx
+
+
+def skip_case_label(tokens, idx, end_idx):
+    idx += 1
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    conditional_depth = 0
+
+    while idx <= end_idx:
+        token = tokens[idx]
+        if token[0] not in ('string', 'char', 'comment_line', 'comment_block'):
+            value = token[1]
+            if value == '(':
+                paren_depth += 1
+            elif value == ')':
+                paren_depth -= 1
+            elif value == '[':
+                bracket_depth += 1
+            elif value == ']':
+                bracket_depth -= 1
+            elif value == '{':
+                brace_depth += 1
+            elif value == '}':
+                if brace_depth == 0:
+                    return idx
+                brace_depth -= 1
+            elif value == '?' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                conditional_depth += 1
+            elif value == ':' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                if conditional_depth:
+                    conditional_depth -= 1
+                else:
+                    return idx + 1
+            elif value == ';' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                return idx
         idx += 1
     return idx
 
@@ -429,6 +518,10 @@ def analyze_scope(tokens, lbrace, rbrace, source, in_loop=False, parent_vars=Non
             idx = skip_preprocessor_line(tokens, idx, rbrace)
             continue
 
+        if t[0] == 'identifier' and t[1] in ('case', 'default'):
+            idx = skip_case_label(tokens, idx, rbrace)
+            continue
+
         if t[0] == 'identifier' and t[1] in ('_yield', '_await', '_await_static'):
             if t[1] == '_await':
                 stmt_start = idx
@@ -559,7 +652,7 @@ def analyze_scope(tokens, lbrace, rbrace, source, in_loop=False, parent_vars=Non
         previous_idx = idx - 1
         while previous_idx > lbrace and tokens[previous_idx][0] in ('whitespace', 'comment_line', 'comment_block'):
             previous_idx -= 1
-        is_statement_start = previous_idx == lbrace or tokens[previous_idx][1] in (';', '{', '}')
+        is_statement_start = previous_idx == lbrace or tokens[previous_idx][1] in (';', '{', '}', ':')
         decl_start = idx
         if is_statement_start:
             vlist, idx = try_parse_declaration(tokens, idx, rbrace, source)
@@ -631,7 +724,10 @@ def analyze_scope(tokens, lbrace, rbrace, source, in_loop=False, parent_vars=Non
                     continue
                 if re.search(r'&\s*' + re.escape(v.name) + r'\b', stmt_text):
                     continue
-                v.value_param_await_line = source.count('\n', 0, tokens[idx][2]) + 1
+                await_line = source.count('\n', 0, tokens[idx][2]) + 1
+                if v.last_use_line is not None and v.last_use_line > await_line:
+                    continue
+                v.value_param_await_line = await_line
                 break
 
     return variables, yields, await_returns
@@ -745,19 +841,24 @@ def variable_hoisting_body(func_info, tokens, source, param_names):
                     inits = []
                     for var in vars_in_decl:
                         if var.init is not None:
-                            inits.append(f"_prv_data->{var.name} = {var.init}")
+                            init_expr = rewrite_promoted_identifiers(var.init, replace_names)
+                            inits.append(f"_prv_data->{var.name} = {init_expr}")
                     if inits:
                         result_parts.append(", ".join(inits))
                     result_parts.append(";")
                 else:
                     for var in vars_in_decl:
                         if var.init is not None:
-                            result_parts.append(f"_prv_data->{var.name} = {var.init};")
+                            init_expr = rewrite_promoted_identifiers(var.init, replace_names)
+                            result_parts.append(f"_prv_data->{var.name} = {init_expr};")
                 i = vars_in_decl[0].decl_end + 1
                 continue
 
         if t[0] == 'identifier' and t[1] in replace_names:
-            result_parts.append(f"_prv_data->{t[1]}")
+            if is_member_identifier(tokens, i):
+                result_parts.append(t[1])
+            else:
+                result_parts.append(f"_prv_data->{t[1]}")
             i += 1
             continue
 
@@ -786,14 +887,34 @@ def apply_state_machine(hoisted_body, fname, ret_type, param_names,
         return body
     inner = body[lbrace + 1 : rbrace]
 
-    pattern_await = re.compile(r'_await\s+(?P<func>\w+)\s*\((?P<args>[^)]*)\)\s*;')
-    pattern_await_static = re.compile(r'_await_static\s*\((?P<obj>[^)]+)\)\s+(?P<func>\w+)\s*\((?P<args>[^)]*)\)\s*;')
-    pattern_yield = re.compile(r'_yield\s*\(\s*\)\s*;')
-    pattern_return = re.compile(r'return\s*(.*?)\s*;')
+    pattern_await = re.compile(r'(?<![A-Za-z0-9_])_await\b\s+(?P<func>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<args>[^)]*)\)\s*;')
+    pattern_await_static = re.compile(r'(?<![A-Za-z0-9_])_await_static\b\s*\((?P<obj>[^)]+)\)\s+(?P<func>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<args>[^)]*)\)\s*;')
+    pattern_yield = re.compile(r'(?<![A-Za-z0-9_])_yield\b\s*\(\s*\)\s*;')
+    pattern_return = re.compile(r'(?<![A-Za-z0-9_])return\b\s*(.*?)\s*;')
+    code_inner = mask_non_code(inner)
+
+    class OriginalSourceMatch:
+        def __init__(self, match, original):
+            self.match = match
+            self.original = original
+
+        def group(self, name=None):
+            if name is None:
+                start, end = self.match.span()
+            else:
+                start, end = self.match.span(name)
+            return self.original[start:end]
+
+        def start(self):
+            return self.match.start()
+
+        def end(self):
+            return self.match.end()
 
     def statement_start_for_pos(text, pos):
-        line_start = text.rfind('\n', 0, pos) + 1
-        line_text = text[line_start:pos]
+        code_text = code_inner if text is inner else mask_non_code(text)
+        line_start = code_text.rfind('\n', 0, pos) + 1
+        line_text = code_text[line_start:pos]
         # An awaited call is usually the right-hand side of its owning statement on the
         # same line, e.g. "uint8_t x = _await foo();". In that case, the statement boundary
         # must start at the beginning of the line, otherwise earlier comment/assignment text
@@ -801,7 +922,7 @@ def apply_state_machine(hoisted_body, fname, ret_type, param_names,
         if '=' in line_text:
             return line_start
         i = pos
-        while i > 0 and text[i - 1] not in ';{}':
+        while i > 0 and code_text[i - 1] not in ';{}:':
             i -= 1
         return i
 
@@ -869,16 +990,18 @@ def apply_state_machine(hoisted_body, fname, ret_type, param_names,
         return prefix
 
     matches = []
-    for m in pattern_await.finditer(inner):
+    for match in pattern_await.finditer(code_inner):
+        m = OriginalSourceMatch(match, inner)
         decl_prefix, recv_var = extract_lhs_before_await(inner, m.start())
         matches.append(('await', m, decl_prefix, recv_var))
-    for m in pattern_await_static.finditer(inner):
+    for match in pattern_await_static.finditer(code_inner):
+        m = OriginalSourceMatch(match, inner)
         decl_prefix, recv_var = extract_lhs_before_await(inner, m.start())
         matches.append(('await_static', m, decl_prefix, recv_var))
-    for m in pattern_yield.finditer(inner):
-        matches.append(('yield', m, '', ''))
-    for m in pattern_return.finditer(inner):
-        matches.append(('return', m, '', ''))
+    for match in pattern_yield.finditer(code_inner):
+        matches.append(('yield', OriginalSourceMatch(match, inner), '', ''))
+    for match in pattern_return.finditer(code_inner):
+        matches.append(('return', OriginalSourceMatch(match, inner), '', ''))
     matches.sort(key=lambda x: x[1].start())
 
     label_prefix = "_colabel_" if callback_mode else f"_colable_{fname}_"
