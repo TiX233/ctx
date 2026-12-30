@@ -10,6 +10,8 @@
     - [delay until](#delay-until)
     - [协程控制块体积优化](#协程控制块体积优化)
     - [信号机制](#信号机制)
+    - [安全取消/销毁](#安全取消销毁)
+    - [互斥锁递归](#互斥锁递归)
 
 ## 翻译脚本优化
 
@@ -92,18 +94,18 @@ t1 和 t2 都是每两个 tick 执行一次，本来是同时创建的紧接执�
 
 ```c
 // 宏定义，使翻译前函数不会将信号处理内容编译进去
-#define ctx_sig(x)  if(0)
+#define ctx_sig     if(0) switch(0)
 
 void co_xxx(struct coro_stu *co){
 
     // 新增信号处理
-    switch(sig){
-        case 1: goto sig_1;
-        case 2: goto sig_2;
-        // ...
-
-        // 特殊信号，要求任务结束并释放内存
-        case -1: goto step_return;
+    if(co->sig){ // sig 不为 0
+        // 负值为特殊信号，外部不建议使用
+        if(co->sig == -1){ // -1 为直接跳转到程序终止处释放协程内存
+            goto step_return;
+        }
+        // 跳至信号处理
+        goto lable_ctx_sig;
     }
 
     // 一般的状态流转跳转
@@ -126,26 +128,232 @@ void co_xxx(struct coro_stu *co){
     xxxxx();
     // ....
 
-    // 函数默认结尾，回收内存
+    // 函数默认结尾，回收协程内存
     step_return:
     free(xxx);
     return ;
 
-    // 在函数末尾增加外部信号处理
-    ctx_sig(1){ // ctx_sig(1) 会被脚本翻译为 sig_1:
-        printf("外界向本协程发送了信号 1\n");
-        // ...
-    }
-    // 脚本自动增加 return 操作，避免走到下一个信号处理
-    return ;
+    // 增加外部信号处理
+    // ctx_sig 块可以放在任意位置，一般放在在函数末尾
+    // ctx_sig 块执行完后不会执行程序后续的内容
+    // 即使没有写 break、return，也会直接退出函数
+    // 除非写了 goto 跑到外面
+    ctx_sig {
+        case 1:
+            printf("外界向本协程发送了信号 1\n");
+            break;
 
-    sig_2: {
-        printf("外界向本协程发送了信号 2\n");
-        // ...
+        case 2:
+            printf("外界向本协程发送了信号 2\n");
+            // ...
+            // 不写 break，后面的 sig 会被接连执行
+
+        case 3:
+            printf("外界向本协程发送了信号 3\n");
+            // ...
     }
-    // 脚本自动增加 return 操作，避免走到下一个信号处理
-    return ;
 }
 ```
 
 好像只有销毁某一协程的时候能用到，其它方面似乎可以用别的方式实现功能  
+
+```c
+// ctx_sig 翻译结果
+
+if(0){
+    lable_ctx_sig:
+    // 用 if 0 包起来，确保一般不会进入这里，除非信号跳转
+    // 并且避免用户不小心写 default 捕获了信号 0
+    int8_t __sig_copy = co->sig;
+    co->sig = 0;
+    switch(__sig_copy){
+        // 用户编写的内容
+        case 1:
+        // ...
+    }
+    return ; // 确保处理完信号之后不会其它执行用户代码
+}
+```
+
+### 安全取消/销毁
+
+目前没有提供销毁任务的 api，只有暂停任务的 api，让用户暂停时手动清理现场。  
+这样并不安全也并不好写，其它任务并不知道被销毁的任务执行到哪里以及执行到多深，容易造成死锁以及引发内存安全问题。  
+但是没有 raii 没办法逆向调用析构，那么前面的信号机制比较刚需，让程序自己去逆向清理，一整条协程链由内到外挨个触发其清理信号。并且支持异步、同步处理信号。
+
+感觉还是很麻烦，还是拆成了额外的状态机，清理操作依旧被分散了，而且要写多次，应该以线性逻辑编写，并且能复用代码
+
+```c
+#define _clean      if(1)
+
+void task_xxx(struct coro_stu *co){
+
+    _await xxx();
+
+    {   // 大括号确定锁作用域，避免和前面的代码同级别，
+        // 前面锁还没申请，不能进这里的 _clean
+        // 获取显示屏锁
+        _await mutex_take(&lock_lcd);
+
+        buf = malloc(123);
+        if(buf != NULL){
+            // 总之就是绘制显存
+            memset(buf, 0xff, 123);
+
+            _await spi_tx(&data, 1000);
+
+            _clean {
+                free(buf);
+            }
+        }
+
+        printf("123\n");
+
+        _clean {
+            mutex_give(&lock_lcd);
+        }
+    }
+}
+
+void spi_tx(uint8_t data, uint32_t size){
+    // 获取 spi 锁
+    _await mutex_take(&lock_spi);
+
+    // spi 发送...
+    spi_dma_send(data, size);
+    _await wait_topic(&spi_tx_over, -1);
+
+    // 释放 spi 锁
+    _clean {
+        spi_tx_stop(); // 停止 spi 发送
+        mutex_give(&lock_spi);
+    }
+}
+```
+
+这个 task 例程就是先获取 lcd 显示屏 锁，然后申请一块显存进行绘制，绘制完后异步 spi 发送刷屏，spi 函数内部会获取 spi 锁，成功后使用 dma 发送，通过等待 spi 传输完成事件来异步等待发送完成，而后释放锁。
+
+**_clean** 中的内容会正常顺序执行，被括起来也和一般代码一样。 
+
+当任务被外部终止，此时会由内而外跳跃执行 **_clean** 中的代码，例如此时正在 spi_tx 内部，异步等待 wait_topic，外部调用终止程序 api，此时会暂停 spi_tx 协程，并且检查出让点同层级的 _clean 是否存在，存在则跳入执行，执行完后跳到函数外层下面的 _clean，这里 spi_tx 外层已经没有额外的 _clean 了，则找到它的父协程也就是 task_xxx 的同层级的 _clean，这里是 free，调用完 free 后不会打印 123，而是会跳入下面的 mutex_give。
+
+相当于把析构函数串行写在函数体内。不需要额外的状态机，只需在原有的清理操作外添加一层 _clean 包围，并且必要时用大括号确定作用域。
+
+```c
+// _clean 翻译逻辑
+
+// 标签后缀为 层_序号
+lable_clean_1_1:
+if(1){
+    // 用户自定义 clean 内容
+    xxx();
+    if(__is_clean_mode) goto lable_clean_下一个clean层号_下个clean序号;
+}
+```
+
+层号与序号均为 1 起。
+跳转的下一个 clean 层号必须是大于等于当前 clean 层号，如果同层，那么下个 clean 序号必须大于当前序号。
+
+对于前面的显示屏例子，相关部分大概可以翻译为如下：
+
+```c
+void task_xxx(struct coro_stu *co){
+
+    // 增加判断是否外部要求进入清理模式
+    if(co->clean & 0x8000){
+        switch(co->clean){
+            case (0x8000 | (2 << 8) | 1): goto lable_clean_2_1;
+            case (0x8000 | (3 << 8) | 1): goto lable_clean_3_1;
+            default: goto lable_step_return;
+        }
+    }
+
+    // 一般的步骤跳转
+    switch(co->step){
+        case 1: goto lable_step_1;
+        case 2: goto lable_step_2;
+        // ...
+    }
+
+    _await xxx();
+
+    {   // 大括号确定锁作用域，避免和前面的代码同级别，
+        // 前面锁还没申请，不能进这里的 _clean
+        // ！作用域起始处标记当前 clean 序号
+        co->clean = (2 << 8) | 1; // 第 2 层第 1 个
+
+        // 获取显示屏锁
+        _await mutex_take(&lock_lcd);
+
+        buf = malloc(123);
+        if(buf != NULL){
+            // ！作用域起始处标记当前 clean 序号
+            co->clean = (3 << 8) | 1; // 第 3 层第 1 个
+            
+            // 总之就是绘制显存
+            memset(buf, 0xff, 123);
+
+            _await spi_tx(&data, 1000);
+
+            // clean 展开
+            lable_clean_3_1:
+            if(1){
+                free(buf);
+                // 最高位作为 clean 模式判断标志
+                if(co->clean & 0x8000) goto lable_clean_2_1;
+            }
+        }
+
+        printf("123\n");
+
+        // clean 展开
+        lable_clean_3_1:
+        if(1){
+            mutex_give(&lock_lcd);
+            // 最后一个 clean，不生成跳转
+        }
+    }
+}
+
+void spi_tx(uint8_t data, uint32_t size){
+
+    // 增加判断是否外部要求进入清理模式
+    if(co->clean & 0x8000){
+        switch(co->clean){
+            case (0x8000 | (1 << 8) | 1): goto lable_clean_1_1;
+            default: goto lable_step_return;
+        }
+    }
+
+    // 一般的步骤跳转
+    switch(co->step){
+        case 1: goto lable_step_1;
+        case 2: goto lable_step_2;
+        // ...
+    }
+
+    // ！作用域起始处标记当前 clean 序号
+    co->clean = (1 << 8) | 1; // 第 1 层第 1 个
+
+    // 获取 spi 锁
+    _await mutex_take(&lock_spi);
+
+    // spi 发送...
+    spi_dma_send(data, size);
+    _await wait_topic(&spi_tx_over, -1);
+
+    // 释放 spi 锁
+    // clean 展开
+    lable_clean_1_1:
+    if(1){
+        spi_tx_stop(); // 停止 spi 发送
+        mutex_give(&lock_spi);
+        // 最后一个 clean，不生成跳转
+    }
+}
+```
+
+
+### 互斥锁递归
+
+目前互斥锁暂不支持递归，感觉实现起来应该不难，额外性能开销不大，只需要多加几个字节存储状态
