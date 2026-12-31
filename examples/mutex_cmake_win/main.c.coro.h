@@ -1,5 +1,5 @@
-#ifndef MAIN_CORO_H_
-#define MAIN_CORO_H_
+#ifndef CTX_CO_MAIN_C_CORO_H_
+#define CTX_CO_MAIN_C_CORO_H_
 
 // Auto-generated private data structures for async coroutines
 
@@ -21,7 +21,7 @@ struct _coval_task_2 {
     // (无)
 
     // 需要持久化的局部变量
-    uint8_t flag_is_time_out;
+    // (无)
 
     // 返回值
     int _coretval_;
@@ -34,7 +34,7 @@ struct _coval_task_3 {
     // (无)
 
     // 需要持久化的局部变量
-    uint8_t flag_is_time_out;
+    // (无)
 
     // 返回值
     int _coretval_;
@@ -42,4 +42,4 @@ struct _coval_task_3 {
 
 struct coro_stu* _co_task_3(struct coro_stu *father, struct coro_stu *co);
 
-#endif // MAIN_CORO_H_
+#endif // CTX_CO_MAIN_C_CORO_H_

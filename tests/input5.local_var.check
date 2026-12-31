@@ -2,15 +2,14 @@ btn_process:
     # 所有局部变量，不包括 const、static、_var_frame、_var_local 标注的变量
     all_local_var:
         uint8_t btn_last_val:
-            作用范围=(33, 74]
+            作用范围=(10, 51]
             跨越出让点=True
         uint8_t btn_new_val:
-            作用范围=(34, 74]
+            作用范围=(11, 51]
             跨越出让点=True
         uint8_t flag_pressing:
-            作用范围=(36, 74]
+            作用范围=(13, 51]
             跨越出让点=True
-
     # 需要提升的变量
     frame_var:
         uint8_t btn_last_val
@@ -21,12 +20,12 @@ process_commands:
     # 所有局部变量，不包括 const、static、_var_frame、_var_local 标注的变量
     all_local_var:
         int len:
-            作用范围=(56, 75]
+            作用范围=(59, 75]
             跨越出让点=True
         uint8_t i:
-            作用范围=(62, 68]
-            跨越出让点=False
-
+            作用范围=(62, 75]
+            跨越出让点=True
     # 需要提升的变量
     frame_var:
         int len
+        uint8_t i

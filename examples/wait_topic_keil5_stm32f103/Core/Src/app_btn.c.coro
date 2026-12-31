@@ -1,45 +1,48 @@
 #include "app_btn.c.coro.h"
 
+// 按键中断服务函数
+// 下降沿才会发布按键单击事件
+
 /**
  * 识别到 _async 关键字
  * 函数名称: btn_check
  * 返回类型: void
  * 起始行号: 7
- * 终止行号: 22
+ * 终止行号: 23
  * 
  * 参数: 
  *       (无)
  * 
- * 需要持久化的局部变量: 
- *           uint8_t flag_wait_topic_timeout
+ * 需要提升的局部变量: 
+ *       (无)
  * 
- * 局部变量作用域详情: 
- *   异步关键字捕获行号: 12, 15, 21
- *   uint8_t flag_wait_topic_timeout: 作用范围=(8, 22], 跨越出让点=True
+ * 挂起点: 
+ *       step 1: await wait_topic @ line 12 receiver=(无接收者)
+ *       step 2: await wait_topic @ line 15 receiver=flag_wait_topic_timeout
+ *       step 3: await led_blink @ line 21 receiver=(无接收者)
  */
 
-// ======== 翻译后的函数体 ========
 uint8_t _cocb_btn_check(struct coro_stu *co) {
-    struct _coval_btn_check *_prv_data = (struct _coval_btn_check *)co->prv_data;
+    struct _coval_btn_check *_ctxgen_priv = (struct _coval_btn_check *)co->prv_data;
+    (void)_ctxgen_priv;
 
     switch(co->step){
-        case 1: goto _colabel_1;
-        case 2: goto _colabel_2;
-        case 3: goto _colabel_3;
+        case 1: goto _ctxgen_label_btn_check_1;
+        case 2: goto _ctxgen_label_btn_check_2;
+        case 3: goto _ctxgen_label_btn_check_3;
     }
 
-
-    _prv_data->flag_wait_topic_timeout = 0;
-
-    while(1){
-
-
+    uint8_t flag_wait_topic_timeout = 0;
+    while (1) {
+        // 无限等待按键单击事件
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 1;
         _co_wait_topic(co, NULL, &topic_btn_click, LTX_INFINITE_TICK);
         return 0; // 出让
-_colabel_1:
-        /* 用户未接收返回值 */
+_ctxgen_label_btn_check_1: ;
+        #ifdef __ctx_customize_retval_wait_topic
+        (void)__ctx_customize_retval_wait_topic(co);
+        #endif
         #ifndef __ctx_customize_no_free_wait_topic
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -47,20 +50,17 @@ _colabel_1:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
         // 等待成功，开始消抖
-        do{
-
-
+        do {
             /* BEGIN: 检测到 _await 关键字，替换 */
             co->step = 2;
             _co_wait_topic(co, NULL, &topic_btn_click, 15);
             return 0; // 出让
-_colabel_2:
+_ctxgen_label_btn_check_2: ;
             #ifndef __ctx_customize_retval_wait_topic
-            _prv_data->flag_wait_topic_timeout = ((struct _coval_wait_topic *)(co->son->prv_data))->_coretval_;
+            flag_wait_topic_timeout = ((struct _coval_wait_topic *)(co->son->prv_data))->_coretval_;
             #else
-            _prv_data->flag_wait_topic_timeout = __ctx_customize_retval_wait_topic(co);
+            flag_wait_topic_timeout = __ctx_customize_retval_wait_topic(co);
             #endif
             #ifndef __ctx_customize_no_free_wait_topic
             // free 子协程对象
@@ -69,16 +69,18 @@ _colabel_2:
             #endif
             co->son = NULL;
             /* END: 检测到 _await 关键字，替换 */
-
-        } while(!_prv_data->flag_wait_topic_timeout);
-
-
+        } while (!flag_wait_topic_timeout);
+        // 等待按键事件如果 15ms 没有超时说明期间产生了新的按键事件，也就是抖动，那么进下一轮循环重新等待 15ms
+        // 超时 15ms 没有新的事件触发说明消抖完毕，开始按键处理
+        // 快速闪烁三次 led2，动态创建
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 3;
         _co_led_blink(co, NULL, 2, 150, 3);
         return 0; // 出让
-_colabel_3:
-        /* 用户未接收返回值 */
+_ctxgen_label_btn_check_3: ;
+        #ifdef __ctx_customize_retval_led_blink
+        (void)__ctx_customize_retval_led_blink(co);
+        #endif
         #ifndef __ctx_customize_no_free_led_blink
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -86,9 +88,7 @@ _colabel_3:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
     }
-_colabel_end:
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -102,22 +102,26 @@ _colabel_end:
 }
 
 struct coro_stu* _co_btn_check(struct coro_stu *father, struct coro_stu *co) {
-    struct _coval_btn_check *_prv_data;
+    struct _coval_btn_check *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
         // 动态分配
         co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
         if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
         co->prv_data = (struct _coval_btn_check *)ctx_mem_data_alloc(sizeof(struct _coval_btn_check));
         if(co->prv_data == NULL){
+            // free 对象
             ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
     }
-    _prv_data = (struct _coval_btn_check *)co->prv_data;
+    _ctxgen_priv = (struct _coval_btn_check *)co->prv_data;
+    (void)_ctxgen_priv;
 
     // 初始化协程对象
     co->father = father;
@@ -149,6 +153,7 @@ struct coro_stu* _co_btn_check(struct coro_stu *father, struct coro_stu *co) {
             return co;
         }
         _LTX_CRITICAL_OUTO();
+
         _cocb_btn_check(co);
         #endif
     }else {
@@ -158,4 +163,3 @@ struct coro_stu* _co_btn_check(struct coro_stu *father, struct coro_stu *co) {
 
     return co;
 }
-

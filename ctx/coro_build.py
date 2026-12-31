@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-如果您觉得让 coro_translater.py 脚本每次都经手需要编译的 c 文件判断其中是否有 _async 关键字很耗时
+废弃，请使用 co_trans.py
+
+如果您觉得让 co_trans.py 脚本每次都经手需要编译的 c 文件判断其中是否有 _async 关键字很耗时
 那么可以用此辅助脚本在编译前统一翻译所有时间戳更新的 coro 文件
 需要您提供一个 coro_list.txt，并在里面提供需要翻译协程的 c 文件的路径
 examples/wait_topic_keil5_stm32f103/coro_list.txt 是一个例子
 
 Regenerate coroutine translation outputs for every file in coro_list.txt.
 
-The normal Keil flow runs coro_translater.py once per file before compiling
+The normal Keil flow runs co_trans.py once per file before compiling
 that file.  This script is meant to run once in "Before Build" instead:
 
     python ../../ctx/coro_build.py
@@ -18,7 +20,7 @@ For each .c listed in coro_list.txt it checks:
     <file>.c  vs  <file>.c.coro  and  <file>.c.coro.h
 
 and only calls the translator when the .c file is newer, an output is missing,
-or coro_translater.py itself is newer than the outputs.
+or co_trans.py itself is newer than the outputs.
 
 Usage:
     python coro_build.py [--list PATH] [--translator PATH] [--line] [--force]
@@ -42,8 +44,8 @@ def eprint(*args: object) -> None:
 
 
 def load_translator(path: Path):
-    """Import coro_translater.py without running its __main__ block."""
-    spec = importlib.util.spec_from_file_location("coro_translater_module", str(path))
+    """Import co_trans.py without running its __main__ block."""
+    spec = importlib.util.spec_from_file_location("co_trans_module", str(path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load translator: {path}")
     module = importlib.util.module_from_spec(spec)
@@ -83,7 +85,7 @@ def read_list(list_path: Path) -> list[Path]:
 
 
 def output_paths(source: Path) -> tuple[Path, Path]:
-    # Matches coro_translater.py: base = os.path.splitext(input)[0]
+    # Matches co_trans.py: base = os.path.splitext(input)[0]
     # then base + '.c.coro' / base + '.c.coro.h'
     base = os.path.splitext(str(source))[0]
     return Path(base + ".c.coro"), Path(base + ".c.coro.h")
@@ -132,8 +134,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--translator",
-        default=str(script_dir / "coro_translater.py"),
-        help="path to coro_translater.py (default: ./coro_translater.py)",
+        default=str(script_dir / "co_trans.py"),
+        help="path to co_trans.py or legacy coro_translater.py (default: ./co_trans.py)",
     )
     parser.add_argument(
         "--line",

@@ -5,6 +5,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
+废弃，请使用 co_trans.py
+
 C 无栈协程 _async 源到源翻译器
 2026年 6月27日: V0.1
 2026年 6月30日: V0.3, 修改协程收尾操作

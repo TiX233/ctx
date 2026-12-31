@@ -1,10 +1,9 @@
-btn_process:
+disp_init:
     # 所有局部变量，不包括 const、static、_var_frame、_var_local 标注的变量
     all_local_var:
         uint32_t i:
-            作用范围=(24, 62]
+            作用范围=(26, 64]
             跨越出让点=True
-
     # 需要提升的变量
     frame_var:
         uint32_t i

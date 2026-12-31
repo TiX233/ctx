@@ -37,9 +37,9 @@ foreach(source IN LISTS PROJECT_SOURCES)
     add_custom_command(
         OUTPUT "${object_file}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMAND "${Python3_EXECUTABLE}" "${CTX_DIR}/coro_translater.py" "${source}"
+        COMMAND "${Python3_EXECUTABLE}" "${CTX_DIR}/co_trans.py" "${source}"
         COMMAND "${CMAKE_C_COMPILER}" ${COMMON_C_FLAGS} "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CTX_DIR}" "-I${CTX_MUTEX_DIR}" "-I${CMAKE_CURRENT_SOURCE_DIR}/../ltx" "-I${CMAKE_CURRENT_SOURCE_DIR}/ltx_config" -c "${source}" -o "${object_file}"
-        DEPENDS "${source}" "${CTX_DIR}/coro_translater.py"
+        DEPENDS "${source}" "${CTX_DIR}/co_trans.py"
         COMMENT "Compiling ${source} with coro preprocessing"
         VERBATIM
     )

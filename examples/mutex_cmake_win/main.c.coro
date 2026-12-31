@@ -1,48 +1,58 @@
 #include "main.c.coro.h"
 
+// 测试用互斥锁
+// 另一个线程/核心
+// ---------- 主线程（调度器 + 任务执行） ----------
+// 初始化临界区
+// 开启空闲休眠则创建唤醒休眠信号量
+// 初始化内存池
+// 启动异步任务
+// 创建另一个线程模拟多核
+// 运行调度器
+// 后续代码不会被执行
+// 另一个核
+// 运行调度器
+
 /**
  * 识别到 _async 关键字
  * 函数名称: task_1
  * 返回类型: void
  * 起始行号: 17
- * 终止行号: 36
+ * 终止行号: 37
  * 
  * 参数: 
  *       (无)
  * 
- * 需要持久化的局部变量: 
- *           (无)
+ * 需要提升的局部变量: 
+ *       (无)
  * 
- * 局部变量作用域详情: 
- *   异步关键字捕获行号: 25, 33, 35
- *   uint8_t flag_is_time_out: 作用范围=(19, 30], 跨越出让点=False
+ * 挂起点: 
+ *       step 1: await ctx_mutex_take @ line 25 receiver=flag_is_time_out
+ *       step 2: await delay_ticks @ line 33 receiver=(无接收者)
+ *       step 3: await ctx_mutex_give @ line 35 receiver=(无接收者)
+ * 
+ * _var_local 安全留栈: flag_is_time_out
  */
 
-// ======== 翻译后的函数体 ========
 uint8_t _cocb_task_1(struct coro_stu *co) {
-    struct _coval_task_1 *_prv_data = (struct _coval_task_1 *)co->prv_data;
+    struct _coval_task_1 *_ctxgen_priv = (struct _coval_task_1 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     switch(co->step){
-        case 1: goto _colabel_1;
-        case 2: goto _colabel_2;
-        case 3: goto _colabel_3;
+        case 1: goto _ctxgen_label_task_1_1;
+        case 2: goto _ctxgen_label_task_1_2;
+        case 3: goto _ctxgen_label_task_1_3;
     }
 
-
-    
-    _var_local uint8_t flag_is_time_out;
-
+    uint8_t flag_is_time_out;
     printf("task1 running...(%d)\n", ltx_Sys_get_tick());
-
     // 超时时间 1000 ticks
-    while(1){
-
-
+    while (1) {
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 1;
         _co_ctx_mutex_take(co, NULL, &mutex_test, 1000);
         return 0; // 出让
-_colabel_1:
+_ctxgen_label_task_1_1: ;
         #ifndef __ctx_customize_retval_ctx_mutex_take
         flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
         #else
@@ -55,22 +65,20 @@ _colabel_1:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
-        if(!flag_is_time_out){
+        if (!flag_is_time_out) {
             break;
         }
         printf("task1 take mutex timeout, retry...(%d)\n", ltx_Sys_get_tick());
     }
-    
     printf("task1 take mutex SUCCESS.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 2;
     _co_delay_ticks(co, NULL, 5000);
     return 0; // 出让
-_colabel_2:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_1_2: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -78,16 +86,15 @@ _colabel_2:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task1 give mutex.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 3;
     _co_ctx_mutex_give(co, NULL, &mutex_test);
     return 0; // 出让
-_colabel_3:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_1_3: ;
+    #ifdef __ctx_customize_retval_ctx_mutex_give
+    (void)__ctx_customize_retval_ctx_mutex_give(co);
+    #endif
     #ifndef __ctx_customize_no_free_ctx_mutex_give
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -95,9 +102,7 @@ _colabel_3:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task1 exit.(%d)\n", ltx_Sys_get_tick());
-_colabel_end:
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -111,22 +116,26 @@ _colabel_end:
 }
 
 struct coro_stu* _co_task_1(struct coro_stu *father, struct coro_stu *co) {
-    struct _coval_task_1 *_prv_data;
+    struct _coval_task_1 *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
         // 动态分配
         co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
         if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
         co->prv_data = (struct _coval_task_1 *)ctx_mem_data_alloc(sizeof(struct _coval_task_1));
         if(co->prv_data == NULL){
+            // free 对象
             ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
     }
-    _prv_data = (struct _coval_task_1 *)co->prv_data;
+    _ctxgen_priv = (struct _coval_task_1 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     // 初始化协程对象
     co->father = father;
@@ -158,6 +167,7 @@ struct coro_stu* _co_task_1(struct coro_stu *father, struct coro_stu *co) {
             return co;
         }
         _LTX_CRITICAL_OUTO();
+
         _cocb_task_1(co);
         #endif
     }else {
@@ -168,44 +178,46 @@ struct coro_stu* _co_task_1(struct coro_stu *father, struct coro_stu *co) {
     return co;
 }
 
-
 /**
  * 识别到 _async 关键字
  * 函数名称: task_2
  * 返回类型: void
  * 起始行号: 39
- * 终止行号: 59
+ * 终止行号: 60
  * 
  * 参数: 
  *       (无)
  * 
- * 需要持久化的局部变量: 
- *           uint8_t flag_is_time_out
+ * 需要提升的局部变量: 
+ *       (无)
  * 
- * 局部变量作用域详情: 
- *   异步关键字捕获行号: 43, 48, 56, 58
- *   uint8_t flag_is_time_out: 作用范围=(41, 53], 跨越出让点=True
+ * 挂起点: 
+ *       step 1: await delay_ticks @ line 43 receiver=(无接收者)
+ *       step 2: await ctx_mutex_take @ line 48 receiver=flag_is_time_out
+ *       step 3: await delay_ticks @ line 56 receiver=(无接收者)
+ *       step 4: await ctx_mutex_give @ line 58 receiver=(无接收者)
  */
 
-// ======== 翻译后的函数体 ========
 uint8_t _cocb_task_2(struct coro_stu *co) {
-    struct _coval_task_2 *_prv_data = (struct _coval_task_2 *)co->prv_data;
+    struct _coval_task_2 *_ctxgen_priv = (struct _coval_task_2 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     switch(co->step){
-        case 1: goto _colabel_1;
-        case 2: goto _colabel_2;
-        case 3: goto _colabel_3;
-        case 4: goto _colabel_4;
+        case 1: goto _ctxgen_label_task_2_1;
+        case 2: goto _ctxgen_label_task_2_2;
+        case 3: goto _ctxgen_label_task_2_3;
+        case 4: goto _ctxgen_label_task_2_4;
     }
 
-
-
+    uint8_t flag_is_time_out;
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 1;
     _co_delay_ticks(co, NULL, 100);
     return 0; // 出让
-_colabel_1:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_2_1: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -213,22 +225,18 @@ _colabel_1:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task2 running...(%d)\n", ltx_Sys_get_tick());
-
     // 超时时间 1000 ticks
-    while(1){
-
-
+    while (1) {
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 2;
         _co_ctx_mutex_take(co, NULL, &mutex_test, 1000);
         return 0; // 出让
-_colabel_2:
+_ctxgen_label_task_2_2: ;
         #ifndef __ctx_customize_retval_ctx_mutex_take
-        _prv_data->flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
+        flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
         #else
-        _prv_data->flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
+        flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
         #endif
         #ifndef __ctx_customize_no_free_ctx_mutex_take
         // free 子协程对象
@@ -237,22 +245,20 @@ _colabel_2:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
-        if(!_prv_data->flag_is_time_out){
+        if (!flag_is_time_out) {
             break;
         }
         printf("task2 take mutex timeout, retry...(%d)\n", ltx_Sys_get_tick());
     }
-    
     printf("task2 take mutex SUCCESS.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 3;
     _co_delay_ticks(co, NULL, 5000);
     return 0; // 出让
-_colabel_3:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_2_3: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -260,16 +266,15 @@ _colabel_3:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task2 give mutex.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 4;
     _co_ctx_mutex_give(co, NULL, &mutex_test);
     return 0; // 出让
-_colabel_4:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_2_4: ;
+    #ifdef __ctx_customize_retval_ctx_mutex_give
+    (void)__ctx_customize_retval_ctx_mutex_give(co);
+    #endif
     #ifndef __ctx_customize_no_free_ctx_mutex_give
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -277,9 +282,7 @@ _colabel_4:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task2 exit.(%d)\n", ltx_Sys_get_tick());
-_colabel_end:
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -293,22 +296,26 @@ _colabel_end:
 }
 
 struct coro_stu* _co_task_2(struct coro_stu *father, struct coro_stu *co) {
-    struct _coval_task_2 *_prv_data;
+    struct _coval_task_2 *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
         // 动态分配
         co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
         if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
         co->prv_data = (struct _coval_task_2 *)ctx_mem_data_alloc(sizeof(struct _coval_task_2));
         if(co->prv_data == NULL){
+            // free 对象
             ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
     }
-    _prv_data = (struct _coval_task_2 *)co->prv_data;
+    _ctxgen_priv = (struct _coval_task_2 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     // 初始化协程对象
     co->father = father;
@@ -340,6 +347,7 @@ struct coro_stu* _co_task_2(struct coro_stu *father, struct coro_stu *co) {
             return co;
         }
         _LTX_CRITICAL_OUTO();
+
         _cocb_task_2(co);
         #endif
     }else {
@@ -350,46 +358,50 @@ struct coro_stu* _co_task_2(struct coro_stu *father, struct coro_stu *co) {
     return co;
 }
 
-
 /**
  * 识别到 _async 关键字
  * 函数名称: task_3
  * 返回类型: void
  * 起始行号: 62
- * 终止行号: 94
+ * 终止行号: 95
  * 
  * 参数: 
  *       (无)
  * 
- * 需要持久化的局部变量: 
- *           uint8_t flag_is_time_out
+ * 需要提升的局部变量: 
+ *       (无)
  * 
- * 局部变量作用域详情: 
- *   异步关键字捕获行号: 66, 71, 79, 81, 84, 90
- *   uint8_t flag_is_time_out: 作用范围=(64, 85], 跨越出让点=True
+ * 挂起点: 
+ *       step 1: await delay_ticks @ line 66 receiver=(无接收者)
+ *       step 2: await ctx_mutex_take @ line 71 receiver=flag_is_time_out
+ *       step 3: await delay_ticks @ line 79 receiver=(无接收者)
+ *       step 4: await ctx_mutex_give @ line 81 receiver=(无接收者)
+ *       step 5: await ctx_mutex_take @ line 84 receiver=flag_is_time_out
+ *       step 6: await ctx_mutex_give @ line 90 receiver=(无接收者)
  */
 
-// ======== 翻译后的函数体 ========
 uint8_t _cocb_task_3(struct coro_stu *co) {
-    struct _coval_task_3 *_prv_data = (struct _coval_task_3 *)co->prv_data;
+    struct _coval_task_3 *_ctxgen_priv = (struct _coval_task_3 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     switch(co->step){
-        case 1: goto _colabel_1;
-        case 2: goto _colabel_2;
-        case 3: goto _colabel_3;
-        case 4: goto _colabel_4;
-        case 5: goto _colabel_5;
-        case 6: goto _colabel_6;
+        case 1: goto _ctxgen_label_task_3_1;
+        case 2: goto _ctxgen_label_task_3_2;
+        case 3: goto _ctxgen_label_task_3_3;
+        case 4: goto _ctxgen_label_task_3_4;
+        case 5: goto _ctxgen_label_task_3_5;
+        case 6: goto _ctxgen_label_task_3_6;
     }
 
-
-
+    uint8_t flag_is_time_out;
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 1;
     _co_delay_ticks(co, NULL, 200);
     return 0; // 出让
-_colabel_1:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_3_1: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -397,22 +409,18 @@ _colabel_1:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task3 running...(%d)\n", ltx_Sys_get_tick());
-
     // 超时时间 1000 ticks
-    while(1){
-
-
+    while (1) {
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 2;
         _co_ctx_mutex_take(co, NULL, &mutex_test, 1000);
         return 0; // 出让
-_colabel_2:
+_ctxgen_label_task_3_2: ;
         #ifndef __ctx_customize_retval_ctx_mutex_take
-        _prv_data->flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
+        flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
         #else
-        _prv_data->flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
+        flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
         #endif
         #ifndef __ctx_customize_no_free_ctx_mutex_take
         // free 子协程对象
@@ -421,22 +429,20 @@ _colabel_2:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
-        if(!_prv_data->flag_is_time_out){
+        if (!flag_is_time_out) {
             break;
         }
         printf("task3 take mutex timeout, retry...(%d)\n", ltx_Sys_get_tick());
     }
-    
     printf("task3 take mutex SUCCESS.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 3;
     _co_delay_ticks(co, NULL, 5000);
     return 0; // 出让
-_colabel_3:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_3_3: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -444,16 +450,15 @@ _colabel_3:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task3 give mutex.(%d)\n", ltx_Sys_get_tick());
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 4;
     _co_ctx_mutex_give(co, NULL, &mutex_test);
     return 0; // 出让
-_colabel_4:
-    /* 用户未接收返回值 */
+_ctxgen_label_task_3_4: ;
+    #ifdef __ctx_customize_retval_ctx_mutex_give
+    (void)__ctx_customize_retval_ctx_mutex_give(co);
+    #endif
     #ifndef __ctx_customize_no_free_ctx_mutex_give
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -461,20 +466,16 @@ _colabel_4:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
     printf("task3 try take again.(%d)\n", ltx_Sys_get_tick());
-
-
-
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 5;
     _co_ctx_mutex_take(co, NULL, &mutex_test, 100);
     return 0; // 出让
-_colabel_5:
+_ctxgen_label_task_3_5: ;
     #ifndef __ctx_customize_retval_ctx_mutex_take
-    _prv_data->flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
+    flag_is_time_out = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
     #else
-    _prv_data->flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
+    flag_is_time_out = __ctx_customize_retval_ctx_mutex_take(co);
     #endif
     #ifndef __ctx_customize_no_free_ctx_mutex_take
     // free 子协程对象
@@ -483,20 +484,17 @@ _colabel_5:
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-
-    if(!_prv_data->flag_is_time_out){
-        
+    if (!flag_is_time_out) {
         printf("task3 take mutex SUCCESS.(%d)\n", ltx_Sys_get_tick());
-
         printf("task3 give mutex.(%d)\n", ltx_Sys_get_tick());
-
-
         /* BEGIN: 检测到 _await 关键字，替换 */
         co->step = 6;
         _co_ctx_mutex_give(co, NULL, &mutex_test);
         return 0; // 出让
-_colabel_6:
-        /* 用户未接收返回值 */
+_ctxgen_label_task_3_6: ;
+        #ifdef __ctx_customize_retval_ctx_mutex_give
+        (void)__ctx_customize_retval_ctx_mutex_give(co);
+        #endif
         #ifndef __ctx_customize_no_free_ctx_mutex_give
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -504,16 +502,11 @@ _colabel_6:
         #endif
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
-
         printf("task3 exit.(%d)\n", ltx_Sys_get_tick());
-
-        /* BEGIN: 检测到用户 return，替换 */
-        goto _colabel_end;
-        /* END: 检测到用户 return，替换 */
-
+        goto _ctxgen_end_task_3;
     }
     printf("task3 take mutex timeout, retry...(%d)\n", ltx_Sys_get_tick());
-_colabel_end:
+_ctxgen_end_task_3: ;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -527,22 +520,26 @@ _colabel_end:
 }
 
 struct coro_stu* _co_task_3(struct coro_stu *father, struct coro_stu *co) {
-    struct _coval_task_3 *_prv_data;
+    struct _coval_task_3 *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
         // 动态分配
         co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
         if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
         co->prv_data = (struct _coval_task_3 *)ctx_mem_data_alloc(sizeof(struct _coval_task_3));
         if(co->prv_data == NULL){
+            // free 对象
             ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
     }
-    _prv_data = (struct _coval_task_3 *)co->prv_data;
+    _ctxgen_priv = (struct _coval_task_3 *)co->prv_data;
+    (void)_ctxgen_priv;
 
     // 初始化协程对象
     co->father = father;
@@ -574,6 +571,7 @@ struct coro_stu* _co_task_3(struct coro_stu *father, struct coro_stu *co) {
             return co;
         }
         _LTX_CRITICAL_OUTO();
+
         _cocb_task_3(co);
         #endif
     }else {
@@ -583,4 +581,3 @@ struct coro_stu* _co_task_3(struct coro_stu *father, struct coro_stu *co) {
 
     return co;
 }
-

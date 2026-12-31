@@ -1,7 +1,7 @@
 /**
  * @file ctx.h
  * @author realTiX
- * @brief c 无栈协程管理器，需要搭配 coro_translater.py 做源到源翻译使用，目前暂时与 ltx 调度器紧耦合
+ * @brief c 无栈协程管理器，需要搭配 co_trans.py（或旧版 coro_translater.py）做源到源翻译使用，目前暂时与 ltx 调度器紧耦合
  * @version 0.12
  * @date 2026-06-28 (0.1, 初步完成设计)
  *       2026-06-29 (0.2, 补充内存分配的判断；修复 delay 用错对象的 bug)
@@ -34,9 +34,10 @@
 // 已经静态创建好了 co 对象的话可以使用这个进行静态 await
 #define _await_static(obj_ptr)
 
-// 用于手动标记变量声明周期的关键字，适用于 V0.8 及以上版本的翻译脚本
-// 翻译脚本一般会自动判断变量生命周期决定是否提升到协程帧
-// 但是为了一些进阶操作或优化，可能会要求某些变量仅作为栈上变量而不提升到协程帧，所以可用以下宏手动控制
+// 用于手动标记变量生命周期的关键字
+// co_trans.py 会用 CFG 活跃性与地址逃逸分析自动判断变量是否提升到协程帧
+// _var_frame 强制提升；_var_local 强制留栈，但翻译器仍会校验其确实不跨挂起/不地址逃逸，
+// 校验失败会报错而不是生成不安全的代码。详见 docs/翻译脚本安全与验证.md
 #define _var_frame
 #define _var_local
 
@@ -47,7 +48,8 @@
 
 // 非 _async 函数启动 _async 函数需要使用此宏，或者 _async 函数启动一个与自己无关的任务
 // obj_ptr 传入 NULL 表示动态创建，执行完毕后会自动释放
-// 使用 V0.6 及以上版本的 coro_translater.py 作为翻译脚本则该宏可以获取返回值，也就是 co 对象指针，便于操作动态创建的对象
+// 使用 co_trans.py（或 V0.6 及以上版本的 coro_translater.py）作为翻译脚本时，
+// 该宏可以获取返回值，也就是 co 对象指针，便于操作动态创建的对象
 #define _start_async(obj_ptr, func, ...)    _co_##func(NULL, obj_ptr, ##__VA_ARGS__)
 
 
