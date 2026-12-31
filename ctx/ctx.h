@@ -77,13 +77,15 @@ struct coro_stu {
 
 // 初始化协程
 void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co));
-// 直接恢复 某协程 的执行，不关心父子关系，不建议用户调用
-// ticks 传入 0 则代表尽快唤醒
+// 直接恢复 某协程 的执行，不关心父子关系，ticks 传入 0 则代表尽快唤醒，不建议用户调用！
 void ctx_coro_wake(struct coro_stu *co, TickType_t ticks);
+
 // 暂停 某协程任务链 的执行
 void ctx_coro_pause(struct coro_stu *co);
 // 恢复 某协程任务链 的执行
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks);
+// 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
+void ctx_coro_destroy(struct coro_stu *co);
 
 // 预设的 delay 函数实现
 void delay_ticks(TickType_t ticks);                                         // *可以使用 _awiat/_await_static 调用

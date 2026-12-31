@@ -1,25 +1,5 @@
 #include "main.c.coro.h"
 
-// 需要注意，新版为了不给事件组额外创建任务不动态分配内存，事件与 的返回值将会是还未触发的事件而不是已触发的事件！
-// 例如 与等待 1011，但是只触发了 0110，那么返回值将会是 1000 0000 0000 0000 0000 0000 0000 1001（最高位为 1 代表超时）
-// 或等待则保持返回已触发的事件
-// 例如 或等待 1011，触发了 0110，那么返回值将会是 0010
-// 测试用事件组，供多个消费者使用
-// 等待事件组的消费者
-// 发布事件的生产者
-// ---------- 主线程（调度器 + 任务执行） ----------
-// 初始化临界区
-// 初始化内存池
-// 启动异步函数
-// 启动消费者
-// 与等待 0b0001，5 秒超时时间
-// 与等待 0b0011，5 秒超时时间
-// 或等待 0b1100，5 秒超时时间
-// 与等待 0b1001，5 秒超时时间
-// 启动生产者
-// 运行调度器
-// 后续代码不会被执行
-
 /**
  * 识别到 _async 关键字
  * 函数名称: task_wait_events
@@ -34,7 +14,7 @@
  *       ctx_events_type_e and_or
  * 
  * 需要提升的局部变量: 
- *       uint32_t events_get
+ *       (无)
  * 
  * 挂起点: 
  *       step 1: await ctx_wait_events @ line 22 receiver=events_get
@@ -54,9 +34,9 @@ uint8_t _cocb_task_wait_events(struct coro_stu *co) {
     return 0; // 出让
 _ctxgen_label_task_wait_events_1: ;
     #ifndef __ctx_customize_retval_ctx_wait_events
-    _ctxgen_priv->events_get = ((struct _coval_ctx_wait_events *)(co->son->prv_data))->_coretval_;
+    uint32_t events_get = ((struct _coval_ctx_wait_events *)(co->son->prv_data))->_coretval_;
     #else
-    _ctxgen_priv->events_get = __ctx_customize_retval_ctx_wait_events(co);
+    uint32_t events_get = __ctx_customize_retval_ctx_wait_events(co);
     #endif
     #ifndef __ctx_customize_no_free_ctx_wait_events
     // free 子协程对象
@@ -65,18 +45,18 @@ _ctxgen_label_task_wait_events_1: ;
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-    if (ctx_Events_is_timeout(_ctxgen_priv->events_get)) {
+    if (ctx_Events_is_timeout(events_get)) {
         // 超时
         if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
-            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_get);
+            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
         } else {
-            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~_ctxgen_priv->events_get));
+            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
         }
     } else {
         if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
-            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_get);
+            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
         } else {
-            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~_ctxgen_priv->events_get));
+            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
         }
     }
     // co->step = 0; // 复位状态机

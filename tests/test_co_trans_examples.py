@@ -401,6 +401,44 @@ class ExampleTranslationTests(unittest.TestCase):
                 msg="task_1 should still declare flag_is_time_out as a stack local",
             )
 
+    def test_events_events_get_is_not_promoted(self) -> None:
+        """``events_get`` is only read via binary ``&`` after its await.
+
+        Acceptance feedback: ``events_wait_for & (~events_get)`` used to mark
+        every local in the expression as address-escaped, which over-promoted
+        the await receiver ``events_get`` into the frame.  Binary ``&`` must not
+        mark address escapes, so ``events_get`` stays a stack local and the
+        generated header must not contain an ``events_get`` frame field.
+        """
+        example = self._example("events")
+        with temp_workspace(prefix="co_trans_example_events_get_") as workspace:
+            _coro, _header, header_text, coro_text = self._translate(example, workspace)
+            block = _struct_block(header_text, "task_wait_events")
+            self.assertTrue(block, msg="task_wait_events frame struct not found in generated header")
+            self.assertNotIn(
+                "events_get",
+                block,
+                msg=(
+                    "events_get must not be a frame field: binary & must not mark "
+                    f"address escapes (frame block was:\n{block})"
+                ),
+            )
+            self.assertNotIn(
+                "->events_get",
+                coro_text,
+                msg="events_get must not be accessed through the frame",
+            )
+            self.assertRegex(
+                coro_text,
+                r"\buint32_t\s+events_get\b",
+                msg="task_wait_events should still declare events_get as a stack local",
+            )
+            self.assertRegex(
+                coro_text,
+                r"events_wait_for\s*&\s*\(\s*~\s*events_get\s*\)",
+                msg="the bitwise-& expressions should be preserved",
+            )
+
     def test_keil_coro_build_list_integration(self) -> None:
         """``coro_build.py --list`` drives ``co_trans.py`` by default and skips up-to-date files."""
         self.assertTrue(CORO_BUILD.is_file(), msg=f"missing coro_build.py: {CORO_BUILD}")

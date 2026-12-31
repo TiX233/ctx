@@ -67,8 +67,14 @@ C99 函数翻译成基于 `ctx.h` / 模板 V2.2 的状态机代码。旧的 `cor
 ===============================================================================
 
 顶层：
-* 普通 C 代码、注释、字符串、字符、预处理指令原样保留，不参与改写（`.coro` 只包含
-  生成代码，原文件通过末尾 `#include "xxx.c.coro"` 与生成代码组合）。
+* 普通 C 代码、注释、字符串、字符、预处理指令在**源文件**中原样保留，不参与改写
+  （`.coro` 只包含生成代码，原文件通过末尾 `#include "xxx.c.coro"` 与生成代码组合）。
+* **源注释范围**：async 函数体（`{...}` 内）中的源注释按原实现保留并随语句/表达式
+  输出到 `_cocb_` callback（块/行注释、语句前/后、行尾、多行、表达式/实参 token 之间；
+  只读不改写，不参与关键字识别、标识符改写、步数统计、宏/模板碰撞检查与生成后自检）。
+  **async 函数体之外**的源注释（文件顶部、普通函数/main、函数签名、函数间）不复制到
+  `.coro`/`.coro.h`；翻译器自己的元数据/模板/`/* fall through */` 注释保留。字符串/
+  字符字面量逐字保留（其中形似注释的 `/*...*/`、`//` 是用户数据）。
 * `_async` 必须是文件顶层一条声明的**首 token**，且必须是函数定义（不支持原型、
   函数指针、表达式、嵌套、条件编译中的定义）；`static _async` 非首 token 报 E3001。
   `_async static ...`（含 `_async static inline`）支持：`static` 传播到生成的
@@ -153,9 +159,13 @@ async 函数体内语句：
   文本不算使用）；所有生成标签都确有引用；switch 的 case/default 前统一补
   `/* fall through */` 注释避免 `-Wimplicit-fallthrough`；static async 的 callback
   顶部补 `(void)<func>;` 保持原 static 函数体“已使用”避免 `-Wunused-function`。
-* 用户注释保留：async 函数体内的注释在对应语句前/末尾按原文输出，顶层/普通函数/
-  签名中的注释放在 `.coro` 的 include 之后；注释不参与关键字识别、标识符改写或
-  活动 token 自检（注释内出现 `_await`/`#line` 等文本是合法用户文本）。
+* 源注释处理：仅 async 函数体（`{...}` 内）的源注释保留——`render` 直接复制表达式源码
+  切片（token 之间/行尾注释），`_flush_comments_before` 按 token 间隙输出语句前/后与
+  块内独立注释，多行注释保留原文。函数体之外（文件顶、普通函数/main、函数签名、函数
+  之间）的源注释不复制到生成物；只保留翻译器元数据 `/** ... */`、模板 `//`/`/* ... */`
+  与 `/* fall through */` 注释。字符串/字符字面量原样保留；注释内容不参与关键字识别、
+  标识符改写、步数统计、宏分析与自检（注释内含 `_await`/`#line`/`_ctxgen_priv` 等文本
+  不会生效，也不会被改写）。
 * `FunctionPlan.frame_fields` 仅列出参数与提升局部变量的字段文本；返回字段
   `_coretval_` 不列入其中。`StepInfo` 同时提供 `receiver_name` 与别名 `receiver`。
 * 生成后自检：重新词法分析生成输出，核对无活动异步/标记 token、step 集合与标签
@@ -171,15 +181,54 @@ async 函数体内语句：
 * 控制流建模：顺序、if/else、while、do-while、for（init/cond/iter/break/continue）、
   switch（分发边保守连接到所有 case/default 与结束节点；fallthrough 自然流动）、
   return、goto/标签、await/yield。
-* 自动变量入帧当且仅当：在某个 post 的 live-in 中；或地址被取/为数组且其词法
-  作用域内存在挂起点；或 `_var_frame`；或所属 for-init 组因 for 作用域含挂起/存在
-  `_var_frame` 而必须整体提升；或声明初始化挂起时在实参/obj 中自引用（为生成正确，
-  保守提升）。数组变量保守视为地址逃逸。
-* `_var_local` 校验（失败 E3007）：位于任一 post 的 live-in；地址被取（`&` 保守标记，
-  含二元 `&` 的保守多标）或为数组且词法作用域内含挂起；位于因挂起/`_var_frame`
-  必须提升的 for-init 中；声明初始化挂起时自引用。`_var_frame` 强制提升始终允许
-  （除非类型/初始化形式受限）。在 CFG 中无法建模的构造一律在解析阶段报错，
-  不静默放行。
+* 地址逃逸只在“取地址/数组地址退化后，地址可能跨越某个挂起”时触发（CFG 前向 may
+  分析）。解析时为变量记录 address-escape 事件：
+  - 一元 `&` 基对象：`&x`/`&(x)`→x、`&s.field`→s、`&arr[i]`→arr、`&buffer`→buffer、
+    `&p->field`→p（保守）、`(cast)&x`→x（含 `(unsigned)&x`、`(int*)&x`、`(uint32_t)&x`
+    等头文件 typedef）、`*&x`→x；`&*p` 取地址与解引用抵消不标，嵌套 `&` 各按 token
+    独立处理。二元按位与 `a & b`、`a & (~b)`、`p & 3` 不标任何操作数；同表达式其他
+    按值变量不因出现 `&` 被误标（`_await f(&x, y)` 只标 x，y 由普通活跃性决定）。
+    `(cast)&x` 与 `(x) & y`、`f() & x`、`sizeof(int) & x` 按上下文区分：`)` 后的 `&`
+    仅当括号闭合类型名时按一元处理，`f(...)`/`sizeof(...)`/`(x)` 为操作数结尾；未知
+    头文件 typedef 的单标识符按类型名处理，`(global) & y` 可能多标（保守方向）。
+  - 数组名在表达式中的使用（数组退化/取元素地址）；`sizeof`/`offsetof` 内不求值，不计。
+  - **死地址值不提升**（用户 input7 验收口径）：地址值在挂起前已不再可观察的两种情况：
+    (a) 纯取地址表达式（cast/括号 + 一元 `&` + 标识符与 `.`/`->` 成员链，**不含下标
+        `[`**）被赋值/初始化到随后**从未被读取**的自动局部（如 input7 的
+        `int a = &flag;`、`def = &abc;`）：该死存储不计事件；目标只要在任意位置被读取
+        （`use(a)`、存入会被读取的指针/局部、作为实参等）就保留事件并保守传播。
+    (b) 纯取地址表达式语句的值被丢弃（`&x;`、`(void)&x;`、`&s.f;`）：不产生地址事件；
+        `.` 成员链只计算地址、不读取对象值，不记活跃性使用；`->` 链需读取根指针的值，
+        保守保留根指针的活跃性使用（但地址仍不逃逸）。因此 input7 的 flag/abc 不提升，
+        `while(c){ _await f(); &x; }` 与 `(void)&x;` 也不提升；`use(&x)`、`&x` 作为实参/
+        赋值给会被读取的局部、`*&x`（含解引用）仍按普通事件提升。
+    (c) 下标 `[...]` 内可能含调用/赋值/自增/逗号等副作用（如 `&arr[side(&arr)]`、
+        `&arr[(gp = &arr, 0)]`）：**不走死值优化**，整个取地址仍按普通事件传播并保守
+        提升数组；`int *p = &arr[2];` 即使 p 从不读取也不做死存储消除（下标地址形态）。
+  - CFG 节点附 `escapes`：表达式语句、if/while/do/for 条件与 for 头、声明初始化、
+    return、await pre 的实参+obj、assign-await post 的 LHS 等均按实际执行位置记录；
+    前向 may 不动点 `escaped_out[n] = escaped_in[n] ∪ escapes[n]` 沿 succ 传播，循环
+    回边/goto/分支自然覆盖。仅当变量位于某个挂起 post 的 `escaped_in` 且该挂起的
+    `_await` token 仍在变量词法作用域内（`scope_start <= token < scope_end`）时
+    `esc_cond=true`；因此：
+    * 地址在最后一次挂起之后才取（如 input7 的 `abc`/`def=&abc`）或内层块在挂起前
+      已结束 → 不提升/不拒绝；
+    * `_await f(&x)`、地址在挂起前产生且其后仍有挂起（含 `use(&x)` 循环回边、存入会被
+      读取的局部/传给普通函数）→ 提升/拒绝；
+    * 地址值已死（见上）→ 不提升/不拒绝；仍保守的边界：地址存入会再被读取的局部
+      （即使该指针在挂起时已死，如 `int *p=&x; p[0]=1; _await tick();`）→ x 仍提升；
+      数组下标/退化在挂起前发生 → 保守作为事件；
+    * `plan.address_escaped` 仅列实际跨挂起逃逸（需提升/拒绝）的局部变量，不等于所有
+      取过地址的变量；数组仅在挂起前发生使用/退化才跨挂起（`_var_local int buffer[4];
+      _await tick();` 未使用安全；`buffer[0]=1` 后再挂起按事件规则提升/拒绝）。
+  - `_var_local` 使用二元按位 `&` 不会误触发地址逃逸。
+* 自动变量入帧当且仅当：在某个 post 的 live-in 中；或 `esc_cond`（地址/数组退化跨
+  挂起逃逸）；或 `_var_frame`；或所属 for-init 组因 for 作用域含挂起/存在 `_var_frame`
+  而必须整体提升；或声明初始化挂起时在实参/obj 中自引用（为生成正确，保守提升）。
+* `_var_local` 校验（失败 E3007）：位于任一 post 的 live-in；`esc_cond`（地址/数组退化
+  跨挂起逃逸）；位于因挂起/`_var_frame` 必须提升的 for-init 中；声明初始化挂起时
+  自引用。`_var_frame` 强制提升始终允许（除非类型/初始化形式受限）。在 CFG 中无法
+  建模的构造一律在解析阶段报错，不静默放行。
 
 ===============================================================================
 明确不支持 / 安全收紧（必须报错，不猜测）
@@ -2924,8 +2973,107 @@ class FunctionParser:
             i += 1
         return ranges
 
+    def _sizeof_skip_ranges(self, toks: Sequence[Token]) -> List[Tuple[int, int]]:
+        """找出 `sizeof` 操作数的 token 区间（含 sizeof 本身；操作数不求值）。
+
+        `sizeof(type)`、`sizeof(expr)`、`sizeof expr` 内不进行数组退化/取地址求值，
+        因此这些区间不产生地址逃逸事件。下标表达式以及数组维度若出现在未求值操作数
+        内同样跳过（保守方向只会少标，不影响真实运行时求值的表达式）。
+        """
+
+        ranges: List[Tuple[int, int]] = []
+        n = len(toks)
+        i = 0
+        while i < n:
+            t = toks[i]
+            if t.kind != "IDENT" or t.text != "sizeof":
+                i += 1
+                continue
+            j = i + 1
+            if j >= n:
+                ranges.append((i, i))
+                i += 1
+                continue
+            if toks[j].text == "(":
+                close = self._match_group(toks, j)
+                if close < 0:
+                    ranges.append((i, n - 1))
+                    break
+                k = close + 1
+            else:
+                k = j
+                while k < n and toks[k].text in (
+                    "+", "-", "*", "&", "!", "~", "++", "--", "sizeof",
+                ):
+                    k += 1
+                if k >= n:
+                    ranges.append((i, n - 1))
+                    break
+                if toks[k].text == "(":
+                    close = self._match_group(toks, k)
+                    k = (close + 1) if close >= 0 else n
+                elif toks[k].kind in ("IDENT", "NUMBER", "STRING", "CHAR"):
+                    k += 1
+                else:
+                    ranges.append((i, k))
+                    i = k + 1
+                    continue
+            # sizeof 操作数可能带下标/成员/调用等后缀链，一并视为未求值。
+            while k < n:
+                if toks[k].text in (".", "->"):
+                    k += 2
+                elif toks[k].text in ("[", "("):
+                    close = self._match_group(toks, k)
+                    k = (close + 1) if close >= 0 else n
+                else:
+                    break
+            ranges.append((i, min(n - 1, k - 1)))
+            i = max(i + 1, k)
+        return ranges
+
+    def escape_events(self, toks: Optional[Sequence[Token]]) -> Dict[str, Token]:
+        """收集表达式中按运行时求值可能发生的地址逃逸事件（变量名 -> 首个事件 token）。
+
+        * 一元 `&` 的基对象（`&x`、`&(x)`、`&s.f`、`&arr[i]`、`(cast)&x`、`*&x` 等，
+          由 `_amp_is_unary`/`_unary_address_base` 判定；`&*p` 抵消不标）；
+        * 数组名在表达式中的使用（数组退化/取元素地址；`sizeof`/`offsetof` 内不求值，
+          不计入）。`&arr[i]` 的基对象与数组名使用都指向 arr。
+
+        这些只是“地址可能被算出/交出”的事件；是否真正跨挂起由 CFG 前向 may 分析判定。
+        """
+
+        events: Dict[str, Token] = {}
+        if not toks:
+            return events
+        skip_ranges = self._offsetof_skip_ranges(toks) + self._sizeof_skip_ranges(toks)
+
+        def skipped(idx: int) -> bool:
+            return any(lo <= idx <= hi for lo, hi in skip_ranges)
+
+        for idx, t in enumerate(toks):
+            if skipped(idx):
+                continue
+            if t.text == "&":
+                if self._amp_is_unary(toks, idx):
+                    base = self._unary_address_base(toks, idx + 1)
+                    if base is not None:
+                        var = self.resolve_map.get(base.start)
+                        if var is not None:
+                            events.setdefault(var.name, base)
+                continue
+            if t.kind != "IDENT":
+                continue
+            var = self.resolve_map.get(t.start)
+            if var is None or not var.is_array:
+                continue
+            prev = toks[idx - 1].text if idx > 0 else None
+            if prev in (".", "->", "struct", "union", "enum"):
+                continue
+            events.setdefault(var.name, t)
+        return events
+
     def _resolve_tokens(self, toks: Sequence[Token], *, validate_expr: bool = True) -> None:
-        """解析表达式/初始化器中的标识符（只解析活动局部/参数），标记取地址并校验。"""
+        """解析表达式/初始化器中的标识符（只解析活动局部/参数），标记一元取地址基对象并校验。"""
 
         if not toks:
             return
@@ -2987,16 +3135,226 @@ class FunctionParser:
                 self.resolve_map[t.start] = var
 
         active_tokens = [t for idx, t in enumerate(toks) if not skipped(idx)]
-        if any(t.text == "&" for t in active_tokens):
-            marked: Set[int] = set()
-            for t in active_tokens:
-                var = self.resolve_map.get(t.start)
-                if var is not None and id(var) not in marked:
-                    marked.add(id(var))
-                    var.address_taken = True
+        self._mark_address_taken(active_tokens)
 
         if validate_expr:
             self._validate_expr_tokens(toks)
+
+    # -- 取地址逃逸分析（task-12：仅一元 & 标记其基对象） ----------------------
+    def _mark_address_taken(self, toks: Sequence[Token]) -> None:
+        """只把一元取地址 `&` 的基对象标为 address_taken；二元按位 `&` 不标记。
+
+        `a & b`、`a & (~b)`、`p & 3` 等按位与表达式的操作数不会被标记；同表达式里
+        其他按值变量也不受影响（`_await f(&x, y)` 只标记 x，y 由普通活跃性决定）。
+        """
+
+        for idx, t in enumerate(toks):
+            if t.text != "&" or not self._amp_is_unary(toks, idx):
+                continue
+            base = self._unary_address_base(toks, idx + 1)
+            if base is None:
+                continue
+            var = self.resolve_map.get(base.start)
+            if var is not None:
+                var.address_taken = True
+
+    def _amp_is_unary(self, toks: Sequence[Token], idx: int) -> bool:
+        """按 C 表达式上下文判断 toks[idx] 的 `&` 是一元取地址还是二元按位与。"""
+
+        if idx <= 0:
+            return True
+        prev = toks[idx - 1]
+        if prev.kind == "PUNCT":
+            if prev.text == ")":
+                # `(type)&x` 的 `)` 结束的是类型名 → 后面的 & 是一元；
+                # `(x) & y`、`f() & x`、`sizeof(int) & x` 的 `)` 结束的是操作数 → 二元。
+                return self._paren_before_is_cast(toks, idx - 1)
+            if prev.text in ("]", "}", "++", "--"):
+                return False
+            return True
+        if prev.kind == "IDENT":
+            # 普通标识符（变量/函数/成员）结束操作数；`sizeof &x` 不是合法 C，按一元保守处理。
+            return prev.text == "sizeof"
+        return False
+
+    def _paren_before_is_cast(self, toks: Sequence[Token], close_idx: int) -> bool:
+        """`toks[close_idx] == ')'`：判断该括号闭合的是否为类型转换 `(type)`。"""
+
+        depth = 0
+        open_idx = -1
+        for k in range(close_idx, -1, -1):
+            if toks[k].text == ")":
+                depth += 1
+            elif toks[k].text == "(":
+                depth -= 1
+                if depth == 0:
+                    open_idx = k
+                    break
+        if open_idx < 0 or open_idx == close_idx:
+            return False
+        if open_idx > 0 and toks[open_idx - 1].kind == "IDENT":
+            # `f(...)`、`sizeof(...)` 等：`)` 结束一个操作数，不可能在此构成转换。
+            return False
+        return self._group_is_type_name(toks[open_idx + 1:close_idx])
+
+    def _group_is_type_name(self, toks: Sequence[Token]) -> bool:
+        """判断括号内 token 序列是否像类型名（区分 `(T)&x` 与 `(x) & y`）。
+
+        规则：组内出现已解析的局部/参数（类型名不会引用变量）→ 表达式；出现类型
+        关键字/限定符 → 类型名；单标识符若为文件 typedef 或未知（可能是头文件
+        typedef，如 `(uint32_t)&x`）→ 类型名；指针星号仅在像声明符的位置
+        （`T *`、`T **`、`(*)(...)`、`T *[N]`）才算类型名，避免把 `(g * h)` 这类
+        全局变量乘法误判；含 `sizeof`/数字/大括号 → 表达式。未知单标识符保守按
+        类型名处理：`(global) & y` 可能把 y 多标为地址逃逸（保守方向），但不会漏掉
+        头文件 typedef 的真实取地址 `(uint32_t)&x`。
+        """
+
+        if not toks:
+            return False
+        for i, t in enumerate(toks):
+            if t.kind == "IDENT" and t.start in self.resolve_map:
+                prev = toks[i - 1].text if i > 0 else None
+                if prev not in ("struct", "union", "enum"):
+                    return False
+        for t in toks:
+            if t.kind == "IDENT" and t.text == "sizeof":
+                return False
+            if t.text in ("{", "}"):
+                return False
+            if t.kind == "IDENT" and t.text in _TYPEISH_KEYWORDS:
+                return True
+        if len(toks) == 1 and toks[0].kind == "IDENT":
+            return toks[0].text not in C_KEYWORDS
+        for i, t in enumerate(toks):
+            if t.text != "*":
+                continue
+            nxt = toks[i + 1] if i + 1 < len(toks) else None
+            if nxt is None or nxt.text in (")", "]", "*") or (
+                nxt.kind == "IDENT" and nxt.text in ("const", "volatile", "restrict")
+            ):
+                return True
+        return False
+
+    def _unary_address_base(self, toks: Sequence[Token], start: int) -> Optional[Token]:
+        """返回一元 `&` 操作数的基对象标识符；`&*p` 无变量地址逃逸时返回 None。
+
+        覆盖 `&x`、`&(x)`、`&s.field`、`&arr[i]`、`&buffer`、`&p->field`；对
+        `&*p`（取地址与解引用抵消）不标记 p；嵌套的 `&`（如 `*&x`、`&*&x`）由
+        主循环按各自的 token 独立处理。
+        """
+
+        n = len(toks)
+        i = start
+        if i >= n:
+            return None
+        t = toks[i]
+        if t.text == "*":
+            return None
+        if t.kind == "IDENT":
+            if t.text in C_KEYWORDS or t.text in VAR_MARKERS:
+                return None
+            if i + 1 < n and toks[i + 1].text == "(":
+                return None  # f(...) 调用结果不是可取地址的变量
+            base: Optional[Token] = t
+            i += 1
+        elif t.text == "(":
+            close = self._match_group(toks, i)
+            if close < 0:
+                return None
+            inner = toks[i + 1:close]
+            if self._group_is_type_name(inner):
+                return None  # 转换 / 复合字面量，没有变量基对象
+            base = self._unary_address_base(inner, 0)
+            if base is None:
+                return None
+            i = close + 1
+        else:
+            return None
+        # 后缀成员/下标链不改变基对象（调用结果则不再视为变量）
+        while i < n:
+            if toks[i].text in (".", "->"):
+                if i + 1 >= n or toks[i + 1].kind != "IDENT":
+                    break
+                i += 2
+            elif toks[i].text == "[":
+                close = self._match_group(toks, i)
+                if close < 0:
+                    break
+                i = close + 1
+            elif toks[i].text == "(":
+                return None
+            else:
+                break
+        return base
+
+    def _lvalue_chain_end(self, toks: Sequence[Token], start: int) -> int:
+        """若 toks[start:] 以无副作用的简单左值链（标识符 + `.`/`->` 成员后缀）开头，
+        返回结束下标；否则 -1。
+
+        仅用于判定“纯取地址表达式”。**不允许下标 `[...]`**：下标表达式内可能含调用/
+        赋值/自增/逗号等副作用（如 `&arr[printf(...)]`），若把整个地址事件当死值删除会漏
+        提升；含下标的地址一律走普通保守事件路径。也不处理调用、解引用或算术运算。
+        """
+
+        n = len(toks)
+        i = start
+        if i >= n:
+            return -1
+        if toks[i].kind == "IDENT":
+            if toks[i].text in C_KEYWORDS or toks[i].text in VAR_MARKERS:
+                return -1
+            i += 1
+        elif toks[i].text == "(":
+            close = self._match_group(toks, i)
+            if close < 0:
+                return -1
+            inner = toks[i + 1:close]
+            if self._lvalue_chain_end(inner, 0) != len(inner):
+                return -1
+            i = close + 1
+        else:
+            return -1
+        while i < n:
+            if toks[i].text in (".", "->"):
+                if i + 1 >= n or toks[i + 1].kind != "IDENT":
+                    return -1
+                i += 2
+            else:
+                break
+        return i
+
+    def _pure_address_expr(self, toks: Sequence[Token]) -> bool:
+        """判断 toks 是否只是一个无副作用的取地址表达式（可带括号/类型转换），如 `&x`、
+        `&s.f`、`&p->f`、`(int)&flag`、`&(x)`；`*&x`、`&x + 1`、`&x == p`、`&*p`、
+        `f(&x)` 以及含下标 `[` 的 `&arr[i]`/`&arr[printf(...)]` 等返回 False。
+
+        仅用于识别“取地址结果存入从未被读取的自动局部”的死存储（如 input7 的
+        `int a = &flag;`）以及纯取地址表达式语句（`&x;`、`(void)&x;`）的死值，使这类
+        不会真正交出地址的写法不被误判为跨挂起逃逸。下标/调用/解引用/赋值/自增等一律
+        保守按普通事件处理，避免漏掉下标表达式内的副作用。
+        """
+
+        rest = list(toks)
+        while rest:
+            if rest[0].text == "(":
+                close = self._match_group(rest, 0)
+                if close < 0:
+                    return False
+                inner = rest[1:close]
+                if self._group_is_type_name(inner):
+                    # `(cast)` 前缀：继续看转换后的表达式（如 (int)&x / (void *)&x）
+                    rest = rest[close + 1:]
+                    continue
+                if close == len(rest) - 1:
+                    rest = inner
+                    continue
+                return False
+            break
+        if not rest or rest[0].text != "&":
+            return False
+        if not self._amp_is_unary(rest, 0):
+            return False
+        return self._lvalue_chain_end(rest, 1) == len(rest)
 
     # -- 挂起调用解析 ------------------------------------------------------
     def _collect_balanced_until_close(self, owner: str) -> List[Token]:
@@ -4041,6 +4399,7 @@ class CfgNode:
     kind: str
     uses: Set[str] = field(default_factory=set)
     defs: Set[str] = field(default_factory=set)
+    escapes: Set[str] = field(default_factory=set)
     succ: List[int] = field(default_factory=list)
 
 
@@ -4066,15 +4425,21 @@ class _CfgBuilder:
         self.user_label_nodes: Dict[str, int] = {}
         self.case_nodes: Dict[int, List[int]] = {}
         self.case_uses: Dict[int, Set[str]] = {}
+        self.case_escapes: Dict[int, Set[str]] = {}
         self.post_nodes: Dict[int, int] = {}
+        # 纯取地址表达式存入“从未被读取的自动局部”的死存储候选：
+        # (节点下标, 目标变量名, 该初始化的逃逸事件集合)。CFG 构图后若目标确实未被读取，
+        # 则从该节点 escapes 中剔除，避免 input7 的 `int a = &flag;` 误当跨挂起逃逸。
+        self.dead_address_stores: List[Tuple[int, str, Set[str]]] = []
         self.break_stack: List[int] = []
         self.continue_stack: List[int] = []
         self.end_node = self.new_node("end")
 
     def new_node(self, kind: str, uses: Optional[Set[str]] = None,
-                 defs: Optional[Set[str]] = None, succ: Optional[List[int]] = None) -> int:
+                 defs: Optional[Set[str]] = None, succ: Optional[List[int]] = None,
+                 escapes: Optional[Set[str]] = None) -> int:
         node = CfgNode(kind=kind, uses=set(uses or ()), defs=set(defs or ()),
-                       succ=list(succ or ()))
+                       escapes=set(escapes or ()), succ=list(succ or ()))
         self.nodes.append(node)
         return len(self.nodes) - 1
 
@@ -4088,6 +4453,52 @@ class _CfgBuilder:
             if var is not None and var.name in self.tracked:
                 result.add(var.name)
         return result
+
+    def escape_names(self, toks: Optional[Sequence[Token]]) -> Set[str]:
+        """表达式 token 中可能发生的地址逃逸事件变量集合（仅已跟踪变量）。"""
+
+        if not toks:
+            return set()
+        names: Set[str] = set()
+        for name in self.fp.escape_events(toks):
+            if name in self.tracked:
+                names.add(name)
+        return names
+
+    def simple_assignment_parts(
+        self, toks: Sequence[Token]
+    ) -> Optional[Tuple[VarInfo, List[Token]]]:
+        """若表达式是简单赋值 `lhs = rhs` 且 lhs 为自动局部变量，返回 (变量, rhs tokens)。"""
+
+        if not toks:
+            return None
+        depth = 0
+        eq_idx = -1
+        eq_count = 0
+        for idx, t in enumerate(toks):
+            if depth == 0 and t.kind == "PUNCT" and t.text in _ASSIGN_OPS:
+                if t.text != "=":
+                    return None
+                eq_count += 1
+                eq_idx = idx
+            if t.text in ("(", "[", "{"):
+                depth += 1
+            elif t.text in (")", "]", "}"):
+                depth -= 1
+        if eq_count != 1:
+            return None
+        lhs = toks[:eq_idx]
+        if len(lhs) != 1 or lhs[0].kind != "IDENT":
+            return None
+        var = self.fp.resolve_map.get(lhs[0].start)
+        if (
+            var is None
+            or var.name not in self.tracked
+            or var.is_param
+            or var.storage != "auto"
+        ):
+            return None
+        return var, list(toks[eq_idx + 1:])
 
     def _expr_uses_defs(self, toks: Sequence[Token]) -> Tuple[Set[str], Set[str]]:
         """返回 (uses, defs)：仅当整条表达式是简单局部纯赋值 `x = rhs` 时识别 def。"""
@@ -4127,9 +4538,11 @@ class _CfgBuilder:
             for label in stmt.labels:
                 if isinstance(label, CaseLabel):
                     uses = self.token_uses(label.value_tokens)
-                    nid = self.new_node("case", uses=uses)
+                    escapes = self.escape_names(label.value_tokens)
+                    nid = self.new_node("case", uses=uses, escapes=escapes)
                     self.case_nodes.setdefault(label.switch_id, []).append(nid)
                     self.case_uses.setdefault(label.switch_id, set()).update(uses)
+                    self.case_escapes.setdefault(label.switch_id, set()).update(escapes)
                 else:
                     nid = self.new_node("label")
                     assert isinstance(label, UserLabel)
@@ -4164,44 +4577,85 @@ class _CfgBuilder:
         if isinstance(stmt, EmptyStmt):
             return after
         if isinstance(stmt, ExprStmt):
-            uses, defs = self._expr_uses_defs(stmt.tokens)
-            return self.new_node("expr", uses=uses, defs=defs, succ=[after])
+            if self.fp._pure_address_expr(stmt.tokens):
+                # 纯取地址表达式语句的值被丢弃（`&x;`、`(void)&x;`、`&s.f;` 等）：
+                # 不算地址逃逸事件；`.` 成员链只计算地址、不读取对象值，不记活跃性使用；
+                # `->` 链需读取根指针的值，保守保留其活跃性使用（但地址仍不逃逸）。
+                uses = (
+                    self.token_uses(stmt.tokens)
+                    if any(t.text == "->" for t in stmt.tokens)
+                    else set()
+                )
+                defs: Set[str] = set()
+                escapes: Set[str] = set()
+            else:
+                uses, defs = self._expr_uses_defs(stmt.tokens)
+                escapes = self.escape_names(stmt.tokens)
+            node_id = self.new_node("expr", uses=uses, defs=defs, succ=[after], escapes=escapes)
+            parts = self.simple_assignment_parts(stmt.tokens)
+            if parts is not None and escapes:
+                lhs_var, rhs_tokens = parts
+                if self.fp._pure_address_expr(rhs_tokens):
+                    self.dead_address_stores.append((node_id, lhs_var.name, set(escapes)))
+            return node_id
         if isinstance(stmt, DeclStmt):
             cur = after
             for decl, var in reversed(list(zip(stmt.declarators, stmt.vars))):
                 uses: Set[str] = set()
+                escapes: Set[str] = set()
                 if decl.initializer is not None and decl.initializer.kind in ("expr", "brace"):
                     uses = self.token_uses(decl.initializer.tokens)
+                    escapes = self.escape_names(decl.initializer.tokens)
                 defs = {var.name} if var.name in self.tracked else set()
-                cur = self.new_node("decl", uses=uses, defs=defs, succ=[cur])
+                node_id = self.new_node("decl", uses=uses, defs=defs, succ=[cur], escapes=escapes)
+                if (
+                    decl.initializer is not None
+                    and decl.initializer.kind == "expr"
+                    and var.storage == "auto"
+                    and not var.is_param
+                    and not var.is_array
+                    and escapes
+                    and self.fp._pure_address_expr(decl.initializer.tokens)
+                ):
+                    self.dead_address_stores.append((node_id, var.name, set(escapes)))
+                cur = node_id
             return cur
         if isinstance(stmt, (AwaitStmt, YieldStmt)):
             call = stmt.call
             pre_uses = self.token_uses(call.obj_tokens) | self.token_uses(call.args_tokens)
+            pre_escapes = self.escape_names(call.obj_tokens) | self.escape_names(call.args_tokens)
             post = self.new_node("post_await", succ=[after])
-            pre = self.new_node("pre_await", uses=pre_uses, succ=[post])
+            pre = self.new_node("pre_await", uses=pre_uses, succ=[post], escapes=pre_escapes)
             self.post_nodes[stmt.step] = post
             return pre
         if isinstance(stmt, DeclAwaitStmt):
             call = stmt.call
             pre_uses = self.token_uses(call.obj_tokens) | self.token_uses(call.args_tokens)
+            pre_escapes = self.escape_names(call.obj_tokens) | self.escape_names(call.args_tokens)
             post_defs = {stmt.var.name} if stmt.var.name in self.tracked else set()
             post = self.new_node("post_decl_await", defs=post_defs, succ=[after])
-            pre = self.new_node("pre_decl_await", uses=pre_uses, succ=[post])
+            pre = self.new_node("pre_decl_await", uses=pre_uses, succ=[post], escapes=pre_escapes)
             self.post_nodes[stmt.step] = post
             return pre
         if isinstance(stmt, AssignAwaitStmt):
             call = stmt.call
             pre_uses = self.token_uses(call.obj_tokens) | self.token_uses(call.args_tokens)
+            pre_escapes = self.escape_names(call.obj_tokens) | self.escape_names(call.args_tokens)
             post_uses: Set[str] = set()
             post_defs: Set[str] = set()
+            post_escapes: Set[str] = set()
             if stmt.receiver_kind == "assign_local" and stmt.receiver_var is not None:
                 if stmt.receiver_var.name in self.tracked:
                     post_defs.add(stmt.receiver_var.name)
             else:
                 post_uses = self.token_uses(stmt.lhs_tokens)
-            post = self.new_node("post_assign_await", uses=post_uses, defs=post_defs, succ=[after])
-            pre = self.new_node("pre_assign_await", uses=pre_uses, succ=[post])
+                # LHS（如数组元素/成员）在恢复后求值，其数组退化/地址事件属于 post 节点。
+                post_escapes = self.escape_names(stmt.lhs_tokens)
+            post = self.new_node(
+                "post_assign_await", uses=post_uses, defs=post_defs,
+                succ=[after], escapes=post_escapes,
+            )
+            pre = self.new_node("pre_assign_await", uses=pre_uses, succ=[post], escapes=pre_escapes)
             self.post_nodes[stmt.step] = post
             return pre
         if isinstance(stmt, LabeledStmt):
@@ -4212,13 +4666,19 @@ class _CfgBuilder:
                 cur = nid
             return cur
         if isinstance(stmt, IfStmt):
-            cond = self.new_node("if_cond", uses=self.token_uses(stmt.cond_tokens))
+            cond = self.new_node(
+                "if_cond", uses=self.token_uses(stmt.cond_tokens),
+                escapes=self.escape_names(stmt.cond_tokens),
+            )
             then_entry = self.build_stmt(stmt.then_stmt, after)
             else_entry = self.build_stmt(stmt.else_stmt, after) if stmt.else_stmt is not None else after
             self.nodes[cond].succ = [then_entry, else_entry]
             return cond
         if isinstance(stmt, WhileStmt):
-            cond = self.new_node("while_cond", uses=self.token_uses(stmt.cond_tokens))
+            cond = self.new_node(
+                "while_cond", uses=self.token_uses(stmt.cond_tokens),
+                escapes=self.escape_names(stmt.cond_tokens),
+            )
             self.break_stack.append(after)
             self.continue_stack.append(cond)
             try:
@@ -4230,7 +4690,10 @@ class _CfgBuilder:
             self.nodes[cond].succ = [body_entry, after]
             return cond
         if isinstance(stmt, DoWhileStmt):
-            cond = self.new_node("do_cond", uses=self.token_uses(stmt.cond_tokens))
+            cond = self.new_node(
+                "do_cond", uses=self.token_uses(stmt.cond_tokens),
+                escapes=self.escape_names(stmt.cond_tokens),
+            )
             self.break_stack.append(after)
             self.continue_stack.append(cond)
             try:
@@ -4241,9 +4704,15 @@ class _CfgBuilder:
             self.nodes[cond].succ = [body_entry, after]
             return body_entry
         if isinstance(stmt, ForStmt):
-            cond = self.new_node("for_cond", uses=self.token_uses(stmt.cond_tokens))
+            cond = self.new_node(
+                "for_cond", uses=self.token_uses(stmt.cond_tokens),
+                escapes=self.escape_names(stmt.cond_tokens),
+            )
             if stmt.iter_tokens:
-                iter_node = self.new_node("for_iter", uses=self.token_uses(stmt.iter_tokens), succ=[cond])
+                iter_node = self.new_node(
+                    "for_iter", uses=self.token_uses(stmt.iter_tokens), succ=[cond],
+                    escapes=self.escape_names(stmt.iter_tokens),
+                )
             else:
                 iter_node = cond
             self.break_stack.append(after)
@@ -4259,7 +4728,11 @@ class _CfgBuilder:
             return self.build_stmt(stmt.init, cond)
         if isinstance(stmt, SwitchStmt):
             entry_uses = self.token_uses(stmt.expr_tokens) | self.case_uses.get(stmt.switch_id, set())
-            entry = self.new_node("switch", uses=entry_uses)
+            entry_escapes = (
+                self.escape_names(stmt.expr_tokens)
+                | self.case_escapes.get(stmt.switch_id, set())
+            )
+            entry = self.new_node("switch", uses=entry_uses, escapes=entry_escapes)
             self.break_stack.append(after)
             try:
                 body_entry = self.build_stmt(stmt.body, after)
@@ -4273,7 +4746,8 @@ class _CfgBuilder:
             return entry
         if isinstance(stmt, ReturnStmt):
             uses = self.token_uses(stmt.expr_tokens) if stmt.expr_tokens else set()
-            return self.new_node("return", uses=uses, succ=[self.end_node])
+            escapes = self.escape_names(stmt.expr_tokens) if stmt.expr_tokens else set()
+            return self.new_node("return", uses=uses, succ=[self.end_node], escapes=escapes)
         if isinstance(stmt, BreakStmt):
             if not self.break_stack:
                 raise _make_error(
@@ -4320,11 +4794,30 @@ def _liveness(nodes: Sequence[CfgNode]) -> Tuple[List[Set[str]], List[Set[str]]]
     return live_in, live_out
 
 
-def _scope_has_suspend(fp: FunctionParser, var: VarInfo) -> bool:
-    for tok in fp.suspend_tokens:
-        if var.scope_start <= tok.start < var.scope_end:
-            return True
-    return False
+def _escape_forward(
+    nodes: Sequence[CfgNode],
+) -> Tuple[List[Set[str]], List[Set[str]]]:
+    """CFG 前向 may 地址逃逸分析：`escaped_out[n] = escaped_in[n] ∪ escapes[n]`。
+
+    沿 succ 传播到不动点，循环回边/goto/分支自然覆盖；`escaped_in[post]` 即“恢复前
+    地址可能已逃逸”的变量集合。节点/边只多不少，保守过近似。
+    """
+
+    escaped_in: List[Set[str]] = [set() for _ in nodes]
+    escaped_out: List[Set[str]] = [set() for _ in nodes]
+    changed = True
+    while changed:
+        changed = False
+        for i, node in enumerate(nodes):
+            out: Set[str] = set(escaped_in[i]) | node.escapes
+            if out != escaped_out[i]:
+                escaped_out[i] = out
+                changed = True
+            for s in node.succ:
+                if not out <= escaped_in[s]:
+                    escaped_in[s] |= out
+                    changed = True
+    return escaped_in, escaped_out
 
 
 def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
@@ -4352,13 +4845,36 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
         )
 
     nodes = builder.nodes
+    # 纯取地址表达式存入从未被读取的自动局部（死存储）：地址不可能参与后续运算/跨挂起，
+    # 从该节点 escapes 中剔除（目标只要在任意位置被读取就保留，保守处理）。
+    read_names: Set[str] = set()
+    for node in nodes:
+        read_names |= node.uses
+    for node_id, target, esc in builder.dead_address_stores:
+        if target not in read_names:
+            nodes[node_id].escapes -= esc
     live_in, _live_out = _liveness(nodes)
+    escaped_in, _escaped_out = _escape_forward(nodes)
     post_live: Dict[int, Set[str]] = {}
     for step, node_id in builder.post_nodes.items():
         post_live[step] = live_in[node_id]
     all_post_live: Set[str] = set()
     for s in post_live.values():
         all_post_live |= s
+
+    # 挂起点处仍在词法作用域内、且恢复前地址可能已逃逸的变量（按 step 对应 _await token）。
+    var_by_name: Dict[str, VarInfo] = {v.name: v for v in locals_order}
+    post_escaped: Set[str] = set()
+    for step, node_id in builder.post_nodes.items():
+        if step < 1 or step > len(fp.suspend_tokens):
+            continue
+        susp_tok = fp.suspend_tokens[step - 1]
+        for name in escaped_in[node_id]:
+            var = var_by_name.get(name)
+            if var is None:
+                continue
+            if var.scope_start <= susp_tok.start < var.scope_end:
+                post_escaped.add(name)
 
     diags: List[Diagnostic] = []
     safe_locals: List[str] = []
@@ -4388,9 +4904,9 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
         if var.storage in ("static", "extern"):
             continue
         in_post = var.name in all_post_live
-        esc_cond = (var.address_taken or var.is_array) and _scope_has_suspend(fp, var)
+        esc_cond = var.name in post_escaped
         grp_req = var.for_group is not None and var.for_group.must_promote
-        if var.address_taken or var.is_array:
+        if esc_cond:
             address_escaped.append(var.name)
         if var.marker == "_var_local":
             reasons: List[str] = []
@@ -4398,9 +4914,15 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
                 reasons.append("恢复后仍需要其值（位于某个挂起 post 节点的 live-in）")
             if esc_cond:
                 if var.is_array:
-                    reasons.append("数组变量且词法作用域内存在挂起点（数组名会退化为指针，地址可能逃逸到恢复之后）")
+                    reasons.append(
+                        "数组的地址在某个挂起之前发生退化/取元素，且词法作用域覆盖该挂起点"
+                        "（地址可能逃逸到恢复之后）"
+                    )
                 else:
-                    reasons.append("取地址（&）且词法作用域内存在挂起点（地址可能逃逸到恢复之后）")
+                    reasons.append(
+                        "取地址（一元 & 的基对象）发生在某个挂起之前且词法作用域覆盖该挂起点"
+                        "（地址可能逃逸到恢复之后）"
+                    )
             if grp_req:
                 reasons.append("所在 for 的初始化变量因 for 作用域含挂起/_var_frame 必须全部提升")
             if var.self_await_ref:
@@ -5811,6 +6333,7 @@ class _CoTranslator:
         self.source = normalize_source_text(source)
         self.lexer = Lexer(self.source, filename)
         self.tokens = self.lexer.tokenize()
+        # async 函数体内的源注释随 callback 原样输出；函数体之外的源注释不复制。
         self.comments: List[Token] = list(self.lexer.comments)
         self.pp_depths: List[int] = []
         self.source_identifiers: Set[str] = set()
@@ -6700,7 +7223,6 @@ class _CoTranslator:
     def _assemble(
         self,
         built: Sequence[BuiltFunction],
-        top_comments: Sequence[Token] = (),
     ) -> Tuple[str, str]:
         guard = _make_header_guard(self.header_basename)
         hlines: List[str] = [
@@ -6719,12 +7241,6 @@ class _CoTranslator:
         header_source = "\n".join(hlines) + "\n"
 
         clines: List[str] = [f'#include "{self.header_basename}"', ""]
-        if top_comments:
-            # 保留 async 函数体之外的用户注释（顶层/普通函数/签名中的注释）；
-            # 注释不参与任何改写或活动 token 判定。
-            for c in sorted(top_comments, key=lambda c: c.start):
-                clines.extend(c.text.split("\n"))
-            clines.append("")
         for b in built:
             clines.extend(b.metadata_source.rstrip("\n").split("\n"))
             clines.append("")
@@ -6764,17 +7280,15 @@ class _CoTranslator:
                 (pf.header.lbrace.end, pf.header.rbrace.start) for pf in self.funcs
             ]
             body_comments: Dict[int, List[Token]] = {}
-            top_comments: List[Token] = []
             for c in self.comments:
                 owner: Optional[ParsedFunction] = None
                 for pf, (lo, hi) in zip(self.funcs, body_ranges):
                     if lo <= c.start and c.end <= hi:
                         owner = pf
                         break
-                if owner is None:
-                    top_comments.append(c)
-                else:
+                if owner is not None:
                     body_comments.setdefault(id(owner), []).append(c)
+                # 函数体之外的源注释（文件顶部、普通函数/main、签名等）不复制到生成物。
             for pf, analysis in analyses:
                 emitter = _FunctionEmitter(
                     pf,
@@ -6787,7 +7301,7 @@ class _CoTranslator:
                 )
                 built.append(emitter.build())
 
-            coro_source, header_source = self._assemble(built, top_comments)
+            coro_source, header_source = self._assemble(built)
             _self_check(
                 built,
                 header_source,

@@ -1,7 +1,5 @@
 #include "app_led_blink.c.coro.h"
 
-// 指定某个 led 闪烁一定次数，并且可指定电平保持时间
-
 /**
  * 识别到 _async 关键字
  * 函数名称: led_blink

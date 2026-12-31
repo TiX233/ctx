@@ -1,8 +1,5 @@
 #include "app_btn.c.coro.h"
 
-// 按键中断服务函数
-// 下降沿才会发布按键单击事件
-
 /**
  * 识别到 _async 关键字
  * 函数名称: btn_check

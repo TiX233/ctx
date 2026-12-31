@@ -30,7 +30,7 @@ python tests/test_co_trans_examples.py -v     # 仓库 examples 副本翻译/结
 - `CO_TRANS_FUZZ_SEED`：基础 seed，默认 0；用例使用 base、base+1、…。
 - `CO_TRANS_FUZZ_KEEP=1`：连通过的工作区也保留（默认仅失败时保留并打印路径）。
 
-本机最近一次结果（Windows、Python 3.10.6、gcc 8.1.0 MinGW-w64）：新门禁 **271 项通过，1 项 Windows 平台限制性跳过**；其中单元/诊断 183 项、CLI 39+1 skip、编译运行层 30 项（14 个 fixture × -O0/-O2 + `--line` 对照）、真实 ltx 层 2 项、随机差分 50 个 seed 全部通过（累计 250 个 seed 验证）；全仓库测试（含旧脚本遗留 4 项）共 275 项通过。`--line`/跳过原因等以实际输出为准。
+本机最近一次结果（Windows、Python 3.10.6、gcc 8.1.0 MinGW-w64）：新门禁 **293 项（292 通过，1 项 Windows 平台限制性跳过）**；其中单元/诊断 204 项、CLI 39+1 skip、编译运行层 30 项（14 个 fixture × -O0/-O2 + `--line` 对照）、真实 ltx 层 2 项、随机差分 11 项测试（默认 50 个 seed 全部通过，累计 250 个 seed 验证）、示例回归 6 项；全仓库测试（含旧脚本遗留 4 项）共 **297 项（296 通过，1 项跳过）**。`--line`/跳过原因等以实际输出为准。
 
 CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windows 环境运行全部。无编译器时 skip 不构成编译验证。
 
@@ -39,10 +39,12 @@ CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windo
 ### 2.1 单元与诊断（`test_co_trans_unit.py`）
 通过公共 API `translate_source()` 检查（不依赖 C 编译器）：
 - 词法/预处理边界（注释、字符串、字符、续行、CRLF、条件编译、宏拒绝）；
+- 源注释范围：仅 async 函数体（`_cocb_`）内的注释保留（内容原样，挂起调用/条件等重写位置上的注释会移到相邻语句或恢复块处）且不参与关键字/改写/步数，函数体之外的顶层/普通函数/main 注释不复制；
 - `_async` 顶层识别、签名/参数/存储类（`static` 传播内部链接、`extern` 不传播、`inline` 剥离）；
 - 语句/声明/四种挂起形态；
 - 标识符保护（成员、tag、标签、goto 目标、类型、字面量、注释、全局遮蔽）；
 - 提升决策（CFG 活跃性、循环回边、switch fallthrough、goto、await 声明接收者、地址逃逸、数组、for-init 作用域）；
+- 地址逃逸精度与跨挂起模型（input7 死地址值、读取载体仍保守、await 实参/普通调用/循环回边、`_var_local` 对应边界、数组退化、下标副作用不被死值优化吞掉）；
 - `_var_local` 安全通过与拒绝；
 - 独立安全审查回归（括号声明符、宏体自由引用/stringize/paste/宏符号别名、模板/运行时敏感宏名碰撞、static 形参同名等）；
 - 错误码/位置；生成结构不变量（无残留关键字、step/case/label 双射、恢复标签后有合法 C 语句、`--line` 合法性、必要标签与告警清理）。

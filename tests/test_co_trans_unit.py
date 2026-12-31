@@ -422,7 +422,12 @@ class CoTransTestCase(unittest.TestCase):
         legitimately mention parameter names outside the frame).
         """
         code = active_c_text(output)
-        self.assertIn(frame_ref(name), code, f"expected frame access {frame_ref(name)} in generated code")
+        # Word boundary matters: ``a`` is a prefix of ``arr``.
+        self.assertRegex(
+            code,
+            rf"{re.escape(FRAME)}\s*->\s*{re.escape(name)}\b",
+            f"expected frame access {frame_ref(name)} in generated code",
+        )
         bare = re.findall(rf"(?<!->)(?<!\.)\b{re.escape(name)}\b", code)
         self.assertEqual(
             bare,
@@ -432,7 +437,11 @@ class CoTransTestCase(unittest.TestCase):
 
     def assert_no_frame_access(self, output: str, name: str):
         code = active_c_text(output)
-        self.assertNotIn(frame_ref(name), code, f"{name!r} must not be promoted/rewritten to {frame_ref(name)}")
+        self.assertNotRegex(
+            code,
+            rf"{re.escape(FRAME)}\s*->\s*{re.escape(name)}\b",
+            f"{name!r} must not be promoted/rewritten to {frame_ref(name)}",
+        )
         self.assertRegex(code, rf"(?<!->)(?<!\.)\b{re.escape(name)}\b")
 
     # -- generation invariants ----------------------------------------------
@@ -692,6 +701,137 @@ class LexicalTests(CoTransTestCase):
         )
         self.assertNotRegex(active_c_text(result.coro_source), r"\b(?:_async|_await|_yield|_var_local)\b")
         self.assertNotIn("fake", active_c_text(result.coro_source))
+        # Source comments (including fake async functions/suspensions in them)
+        # are omitted from the generated implementation.
+        self.assertNotIn("/* _async void fake", result.coro_source)
+        self.assertNotIn("// _await ghost(); _yield(); _async _await_static", result.coro_source)
+
+    def test_source_comments_outside_async_body_are_omitted_inside_body_preserved(self):
+        source = (
+            "/* TOP_COMMENT_MARKER: _async void fake_top(void) { _await ghost_top(); } */\n"
+            "// TOP_LINE_MARKER: _await ghost_line();\n"
+            "// ORDINARY_FUNCTION_MARKER\n"
+            "int normal(void)\n"
+            "{\n"
+            "    /* ORDINARY_BODY_MARKER */\n"
+            "    return 0;\n"
+            "}\n"
+            "/* MAIN_COMMENT_MARKER */\n"
+            "int main(void)\n"
+            "{\n"
+            "    // MAIN_BODY_MARKER\n"
+            "    return 0;\n"
+            "}\n"
+            "_async /* SIGNATURE_MARKER */ void task(void)\n"
+            "{\n"
+            "    /* BODY_BLOCK_MARKER: _await phantom_block(); _var_local int z; */\n"
+            "    // BODY_LINE_MARKER: _yield(); _async _await_static\n"
+            '    const char *text = "STRING_MARKER: _await _yield _async _var_local";\n'
+            "    char ch = 'Q';\n"
+            "    _await tick();\n"
+            "    use(text, ch);\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        raw = result.coro_source
+        header = result.header_source
+        callback = callback_body(raw, "task")
+        self.assertEqual(plan.suspension_count, 1)
+        self.assertEqual(step_attr(plan.steps[0], "callee"), "tick")
+        self.assert_promoted(plan, {"text", "ch"})
+
+        # Comments outside the async body (file top, ordinary functions/main,
+        # async signature) are not copied into the generated files.
+        outside_markers = (
+            "TOP_COMMENT_MARKER",
+            "TOP_LINE_MARKER",
+            "ORDINARY_FUNCTION_MARKER",
+            "ORDINARY_BODY_MARKER",
+            "MAIN_COMMENT_MARKER",
+            "MAIN_BODY_MARKER",
+            "SIGNATURE_MARKER",
+            "fake_top",
+            "ghost_top",
+            "ghost_line",
+        )
+        for marker in outside_markers:
+            self.assertNotIn(marker, raw, f"outside-body comment text {marker!r} must not be copied into .coro")
+            self.assertNotIn(marker, header, f"outside-body comment text {marker!r} must not appear in .coro.h")
+
+        # Comments inside the async body are preserved verbatim in the callback.
+        body_block = "/* BODY_BLOCK_MARKER: _await phantom_block(); _var_local int z; */"
+        body_line = "// BODY_LINE_MARKER: _yield(); _async _await_static"
+        self.assertIn(body_block, raw)
+        self.assertIn(body_line, raw)
+        self.assertIn(body_block, callback)
+        self.assertIn(body_line, callback)
+        self.assertNotIn("BODY_BLOCK_MARKER", header)
+        self.assertNotIn("BODY_LINE_MARKER", header)
+        self.assertNotIn("_co_phantom_block", raw)
+        # Preserved body comments are still comments: they do not count as
+        # active tokens for keyword/step/macro/rewrite analysis.
+        active = active_c_text(raw)
+        for marker in ("BODY_BLOCK_MARKER", "BODY_LINE_MARKER", "phantom_block"):
+            self.assertNotIn(marker, active)
+        self.assertNotRegex(active, r"\b(?:_async|_await_static|_await|_yield|_var_local)\b")
+
+        self.assertIn(
+            '"STRING_MARKER: _await _yield _async _var_local"',
+            raw,
+            "string literals must be preserved verbatim",
+        )
+        self.assertIn("'Q'", raw, "character literals must be preserved verbatim")
+        self.assertRegex(raw, r"/\*.*?\*/", "generated metadata comments must be kept")
+        self.assert_steps_invariants(result, plan)
+
+    def test_comments_containing_await_are_preserved_but_create_no_steps_or_symbols(self):
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    /* _await fake_block(); _yield(); _async void ghost(void) { } */\n"
+            "    // _await fake_line(); _var_local int hidden = 1;\n"
+            "    int x = 1;\n"
+            "    _await tick();\n"
+            "    use(x);\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        raw = result.coro_source
+        callback = callback_body(raw, "task")
+        self.assertEqual(plan.suspension_count, 1)
+        self.assertEqual(step_numbers(plan), [1])
+        self.assertEqual(step_kinds(plan), ["await"])
+        self.assertEqual(step_attr(plan.steps[0], "callee"), "tick")
+        for token in ("fake_block", "fake_line", "hidden"):
+            self.assertIn(token, raw, f"body comment text {token!r} must be preserved verbatim")
+        self.assertIn("fake_block", callback)
+        self.assertIn("hidden", callback)
+        for symbol in ("_co_fake_block", "_co_fake_line", "_co_ghost"):
+            self.assertNotIn(symbol, raw, f"comment-only token {symbol!r} must not become a generated symbol")
+        self.assertRegex(active_c_text(raw), r"_co_tick\s*\(\s*co\s*,\s*NULL\s*\)\s*;")
+        self.assertNotRegex(active_c_text(raw), r"\b(?:_await|_yield|_var_local)\b")
+        self.assert_steps_invariants(result, plan)
+
+        # Comments with fake suspensions only: preserved, but no step is created.
+        no_await = (
+            "_async void task(void)\n"
+            "{\n"
+            "    /* _await fake(); _yield(); */\n"
+            "    // _await fake_again();\n"
+            "    use(1);\n"
+            "}\n"
+        )
+        result = self.assert_ok(no_await)
+        plan = self.plan(result)
+        self.assertEqual(plan.suspension_count, 0)
+        self.assertEqual(plan.steps, [])
+        self.assertIn("_await fake(); _yield();", result.coro_source)
+        self.assertIn("_await fake_again();", result.coro_source)
+        self.assertNotIn("_co_fake", result.coro_source)
+        self.assertNotIn("_co_fake_again", result.coro_source)
+        self.assertNotRegex(active_c_text(result.coro_source), r"\b(?:_await|_yield)\b")
 
     def test_string_escapes_and_character_constants(self):
         source = (
@@ -733,6 +873,10 @@ class LexicalTests(CoTransTestCase):
         plan = self.plan(result)
         self.assertEqual(plan.suspension_count, 0, "a spliced // comment line must stay a comment")
         self.assertNotRegex(active_c_text(result.coro_source), r"\b_await\b")
+        # The comment is inside the async body, so it is preserved verbatim and
+        # its spliced second line remains comment text.
+        self.assertIn("// this comment swallows the next line: \\\n    _await ghost(); keep = 2;", result.coro_source)
+        self.assertIn("swallows the next line", callback_body(result.coro_source, "task"))
         self.assert_promoted(plan, set())
 
     def test_string_line_continuation_is_swallowed(self):
@@ -2566,12 +2710,20 @@ class IdentifierRewritingTests(CoTransTestCase):
         self.assertIn('"value _await _yield"', raw)
         self.assertIn('L"value"', raw)
         self.assertIn('u8"value"', raw)
+        # Comments inside the async body are preserved verbatim and are never
+        # rewritten as identifiers.
+        callback = callback_body(raw, "task")
+        self.assertIn("/* comment: value _await */", raw, "body comments must be preserved verbatim")
+        self.assertIn("// another value _await", raw, "body comments must be preserved verbatim")
+        self.assertIn("/* comment: value _await */", callback)
+        self.assertIn("// another value _await", callback)
         self.assertNotIn("_ctxgen_priv->value _await", raw)
+        self.assertNotIn("/* comment: _ctxgen_priv->value", raw)
+        self.assertNotIn("// another _ctxgen_priv->value", raw)
         self.assert_frame_access(raw, "value")
         self.assert_frame_access(raw, "plain")
         cleaned = active_c_text(raw)
-        # Comments are not emitted into generated code; their contents must not
-        # leak into active code or be rewritten as identifiers.
+        # Preserved comments must not leak into active code / keyword analysis.
         self.assertNotIn("value _await", cleaned)
         self.assertNotIn("comment:", cleaned)
         self.assertNotRegex(cleaned, r"\b_await\b")
@@ -2777,6 +2929,7 @@ class PromotionLivenessTests(CoTransTestCase):
         result = self.assert_ok(source)
         plan = self.plan(result)
         self.assert_promoted(plan, {"sensor"}, context="address passed to a child across a suspension may outlive the stack frame")
+        self.assertIn("sensor", plan.address_escaped)
         self.assertEqual(frame_field_names(plan), ["sensor"])
         cleaned = active_c_text(result.coro_source)
         self.assertRegex(cleaned, r"_co_read_sensor\s*\(\s*co\s*,\s*NULL\s*,\s*&\s*_ctxgen_priv->sensor\s*\)\s*;")
@@ -2815,6 +2968,7 @@ class PromotionLivenessTests(CoTransTestCase):
                 self.assertRegex(cleaned, pattern)
                 for variable in expected_promoted:
                     self.assert_frame_access(result.coro_source, variable)
+                    self.assertIn(variable, plan.address_escaped)
                 self.assert_steps_invariants(result, plan)
 
     def test_address_taken_without_suspend_in_lexical_scope_is_not_promoted(self):
@@ -2847,6 +3001,7 @@ class PromotionLivenessTests(CoTransTestCase):
         result = self.assert_ok(source)
         plan = self.plan(result)
         self.assertIn("target", promoted_locals(plan), "taking &target with a suspension in scope must promote target")
+        self.assertIn("target", plan.address_escaped)
         self.assertRegex(active_c_text(result.coro_source), r"&\s*_ctxgen_priv->target")
         self.assert_steps_invariants(result, plan)
 
@@ -3223,10 +3378,6 @@ class VarLocalTests(CoTransTestCase):
                 "address-stored-before-await",
                 "_async void task(void)\n{\n    _var_local int x = 1;\n    int *p = &x;\n    use(p);\n    _await tick();\n}\n",
             ),
-            (
-                "array-in-scope-with-suspend",
-                "_async void task(void)\n{\n    _var_local int buffer[4];\n    _await tick();\n}\n",
-            ),
         ]
         for name, source in cases:
             with self.subTest(case=name):
@@ -3252,23 +3403,31 @@ class VarLocalTests(CoTransTestCase):
             (
                 "assigned-before-dead-after",
                 "_async void task(void)\n{\n    _var_local int x = 1;\n    _await tick();\n}\n",
+                "x",
             ),
             (
                 "inner-scope-before-outer-await",
                 "_async void task(void)\n{\n    {\n        _var_local int x = 1;\n        use(x);\n    }\n    _await tick();\n}\n",
+                "x",
             ),
             (
                 "no-suspension-at-all",
                 "_async void task(void)\n{\n    _var_local int x = 1;\n    use(x);\n}\n",
+                "x",
+            ),
+            (
+                "unused-array-no-decay-event",
+                "_async void task(void)\n{\n    _var_local int buffer[4];\n    _await tick();\n}\n",
+                "buffer",
             ),
         ]
-        for name, source in cases:
+        for name, source, variable in cases:
             with self.subTest(case=name):
                 result = self.assert_ok(source)
                 plan = self.plan(result)
                 self.assert_promoted(plan, set())
-                self.assert_no_frame_access(result.coro_source, "x")
-                self.assertIn("x", plan.liveness_safe_locals)
+                self.assert_no_frame_access(result.coro_source, variable)
+                self.assertIn(variable, plan.liveness_safe_locals)
                 self.assertNotIn("_var_local", active_c_text(result.coro_source))
 
     def test_liveness_safe_locals_lists_only_safe_var_locals(self):
@@ -3727,17 +3886,20 @@ class ReviewRegressionTests(CoTransTestCase):
             (
                 "block-comment",
                 "_async void f(void)\n{\n    /* _ctxgen_priv */\n    _await tick();\n}\n",
+                "/* _ctxgen_priv */",
             ),
             (
                 "line-comment",
                 "_async void f(void)\n{\n    // _ctxgen_priv\n    _await tick();\n}\n",
+                "// _ctxgen_priv",
             ),
             (
                 "string-literal",
                 '_async void f(void)\n{\n    "_ctxgen_priv";\n    _await tick();\n}\n',
+                '"_ctxgen_priv"',
             ),
         ]
-        for name, source in cases:
+        for name, source, needle in cases:
             with self.subTest(case=name):
                 result = self.assert_ok(source)
                 plan = self.plan(result)
@@ -3750,7 +3912,12 @@ class ReviewRegressionTests(CoTransTestCase):
                     "void callback with no real frame use must still cast the frame pointer",
                 )
                 self.assertNotIn("_ctxgen_priv->", body, "comments/strings must not count as frame accesses")
-                self.assertIn("_ctxgen_priv", result.coro_source, "comment/string text is preserved verbatim")
+                self.assertIn(
+                    needle,
+                    result.coro_source,
+                    "body comments and string literals must be preserved verbatim",
+                )
+                self.assertIn(needle, body, "callback body should retain the comment/string verbatim")
                 self.assert_steps_invariants(result, plan)
 
     def test_generated_symbol_conflicts_allow_members_other_locals_calls_and_type_refs(self):
@@ -4833,6 +5000,861 @@ class TemplateMacroCollisionTests(CoTransTestCase):
             with self.subTest(macro=macro):
                 source = f"#define {macro}\n_async void f(void)\n{{\n    _await tick();\n}}\n"
                 self.assert_error(source, "E3008", line=1)
+
+
+# ---------------------------------------------------------------------------
+# Precise unary-& address escape analysis (task-12/task-13)
+# ---------------------------------------------------------------------------
+
+class AddressEscapePrecisionRegressionTests(CoTransTestCase):
+    """Binary bitwise ``&`` must not mark every local in the expression as escaped.
+
+    Acceptance feedback: the events example's ``events_wait_for & (~events_get)``
+    over-promoted the await receiver ``events_get`` because any expression
+    containing ``&`` marked all its locals as address-taken.  Only the base
+    object of a *unary* ``&`` (parentheses/casts/member/index chains), plus
+    arrays conservatively, may be marked as address-escaped.
+    """
+
+    def test_binary_bitwise_and_does_not_mark_events_style_receiver(self):
+        cases = [
+            (
+                "events-not",
+                "_async void task(uint32_t flags)\n"
+                "{\n"
+                "    uint32_t ev = _await g();\n"
+                "    if (flags & (~ev)) {\n"
+                "        use(1);\n"
+                "    }\n"
+                "    use(ev);\n"
+                "}\n",
+                r"_ctxgen_priv->flags\s*&\s*\(\s*~\s*ev\s*\)",
+                {"ev"},
+                set(),
+            ),
+            (
+                "events-plain",
+                "_async void task(uint32_t flags)\n"
+                "{\n"
+                "    uint32_t ev = _await g();\n"
+                "    if (flags & ev) {\n"
+                "        use(1);\n"
+                "    }\n"
+                "    use(ev);\n"
+                "}\n",
+                r"_ctxgen_priv->flags\s*&\s*ev\b",
+                {"ev"},
+                set(),
+            ),
+            (
+                "bitand-mask",
+                "_async void task(void)\n"
+                "{\n"
+                "    int p = 3;\n"
+                "    int r = p & 3;\n"
+                "    _await tick();\n"
+                "    use(r);\n"
+                "}\n",
+                r"\bp\s*&\s*3\b",
+                {"p"},
+                {"r"},
+            ),
+        ]
+        for name, source, pattern, unescaped_locals, expected_promoted in cases:
+            with self.subTest(case=name):
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, expected_promoted, context="binary & must not make operands live/address-escaped")
+                escaped = set(plan.address_escaped)
+                for variable in unescaped_locals:
+                    self.assertNotIn(variable, escaped, f"binary & must not mark {variable!r} address-escaped")
+                self.assertRegex(active_c_text(result.coro_source), pattern)
+                if name == "bitand-mask":
+                    self.assert_no_frame_access(result.coro_source, "p")
+                    self.assertRegex(active_c_text(result.coro_source), r"\bint\s+p\s*=\s*3\s*;")
+                else:
+                    self.assert_no_frame_access(result.coro_source, "ev")
+                    self.assertRegex(active_c_text(result.coro_source), r"uint32_t\s+ev\s*=")
+                    self.assertRegex(active_c_text(result.coro_source), r"use\s*\(\s*ev\s*\)\s*;")
+                self.assert_steps_invariants(result, plan)
+
+    def test_unary_address_of_forms_still_promote_and_report_escape(self):
+        cases = [
+            ("take-call", "int ev = 1;\n    take(&ev);\n    _await tick();\n", {"ev"}, {"ev"}),
+            ("await-argument", "int ev = 1;\n    _await f(&ev);\n", {"ev"}, {"ev"}),
+            ("parenthesized", "int x = 1;\n    take(&(x));\n    _await tick();\n", {"x"}, {"x"}),
+            (
+                "cast-unsigned",
+                "int x = 1;\n    unsigned a = (unsigned)&x;\n    _await tick();\n    use(a);\n",
+                {"x", "a"},
+                {"x"},
+            ),
+            (
+                "cast-pointer",
+                "int x = 1;\n    int *p = (int*)&x;\n    _await tick();\n    use(p);\n",
+                {"x", "p"},
+                {"x"},
+            ),
+            (
+                "deref-address",
+                "int x = 1;\n    int v = *&x;\n    _await tick();\n    use(v);\n",
+                {"x", "v"},
+                {"x"},
+            ),
+        ]
+        for name, body, expected_promoted, expected_escaped in cases:
+            with self.subTest(case=name):
+                source = "_async void task(void)\n{\n    " + body + "}\n"
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, expected_promoted)
+                escaped = set(plan.address_escaped)
+                self.assertTrue(
+                    expected_escaped.issubset(escaped),
+                    f"unary & base {sorted(expected_escaped)} must be reported in address_escaped, got {sorted(escaped)}",
+                )
+                for variable in expected_promoted - expected_escaped:
+                    self.assertNotIn(variable, escaped, "only the address base object may be marked address-escaped")
+                self.assert_steps_invariants(result, plan)
+
+    def test_address_of_member_array_and_buffer_promote_base(self):
+        cases = [
+            ("member", "struct S s;\n    _await fill(&s.f);\n", "s", r"&\s*_ctxgen_priv->s\s*\.\s*f"),
+            ("subscript", "int arr[4];\n    _await fill(&arr[2]);\n", "arr", r"&\s*_ctxgen_priv->arr\s*\[\s*2\s*\]"),
+            ("array-address", "int buf[4];\n    _await fill(&buf);\n", "buf", r"&\s*_ctxgen_priv->buf\b"),
+        ]
+        for name, body, base, pattern in cases:
+            with self.subTest(case=name):
+                source = "_async void task(void)\n{\n    " + body + "}\n"
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, {base})
+                self.assertIn(base, plan.address_escaped)
+                self.assertRegex(active_c_text(result.coro_source), pattern)
+                self.assert_frame_access(result.coro_source, base)
+                self.assert_steps_invariants(result, plan)
+
+    def test_await_mixed_address_argument_does_not_escape_other_locals(self):
+        unused = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int x = 1;\n"
+            "    int y = 2;\n"
+            "    _await f(&x, y);\n"
+            "}\n"
+        )
+        result = self.assert_ok(unused)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"x"}, context="y is not used after the await and is not address-taken")
+        self.assertIn("x", plan.address_escaped)
+        self.assertNotIn("y", plan.address_escaped)
+        self.assertRegex(
+            active_c_text(result.coro_source),
+            r"_co_f\s*\(\s*co\s*,\s*NULL\s*,\s*&\s*_ctxgen_priv->x\s*,\s*y\s*\)\s*;",
+        )
+        self.assert_no_frame_access(result.coro_source, "y")
+        self.assertRegex(active_c_text(result.coro_source), r"\bint\s+y\s*=\s*2\s*;")
+        self.assert_steps_invariants(result, plan)
+
+        used = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int x = 1;\n"
+            "    int y = 2;\n"
+            "    _await f(&x, y);\n"
+            "    use(y);\n"
+            "}\n"
+        )
+        result = self.assert_ok(used)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"x", "y"})
+        self.assertIn("x", plan.address_escaped)
+        self.assertNotIn("y", plan.address_escaped, "y is promoted by liveness, not by address escape")
+        self.assert_frame_access(result.coro_source, "y")
+        self.assert_steps_invariants(result, plan)
+
+    def test_var_local_binary_and_is_safe_while_real_address_and_liveness_still_rejected(self):
+        safe_events = (
+            "_async void task(uint32_t flags)\n"
+            "{\n"
+            "    _var_local uint32_t ev = _await g();\n"
+            "    if (flags & (~ev)) {\n"
+            "        use(ev);\n"
+            "    }\n"
+            "}\n"
+        )
+        result = self.assert_ok(safe_events)
+        plan = self.plan(result)
+        self.assert_promoted(plan, set())
+        self.assertIn("ev", plan.liveness_safe_locals)
+        self.assertNotIn("ev", plan.address_escaped)
+        self.assert_no_frame_access(result.coro_source, "ev")
+        self.assertNotIn("_var_local", active_c_text(result.coro_source))
+        self.assertRegex(active_c_text(result.coro_source), r"_ctxgen_priv->flags\s*&\s*\(\s*~\s*ev\s*\)")
+        self.assert_steps_invariants(result, plan)
+
+        safe_mask = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _var_local int p = 3;\n"
+            "    int r = p & 3;\n"
+            "    _await tick();\n"
+            "    use(r);\n"
+            "}\n"
+        )
+        result = self.assert_ok(safe_mask)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"r"})
+        self.assertIn("p", plan.liveness_safe_locals)
+        self.assertNotIn("p", plan.address_escaped)
+        self.assert_no_frame_access(result.coro_source, "p")
+        self.assert_frame_access(result.coro_source, "r")
+        self.assert_steps_invariants(result, plan)
+
+        rejected = [
+            (
+                "binary-and-still-live",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 1;\n"
+                "    int r = x & 3;\n"
+                "    _await tick();\n"
+                "    use(x, r);\n"
+                "}\n",
+            ),
+            (
+                "take-address",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 1;\n"
+                "    take(&x);\n"
+                "    _await tick();\n"
+                "}\n",
+            ),
+            (
+                "cast-address",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 1;\n"
+                "    _await f((unsigned)&x);\n"
+                "}\n",
+            ),
+            (
+                "member-address",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local struct record rec;\n"
+                "    _await fill(&rec.value);\n"
+                "}\n",
+            ),
+        ]
+        for name, source in rejected:
+            with self.subTest(case=name):
+                self.assert_error(source, "E3007")
+
+
+# ---------------------------------------------------------------------------
+# Address escape only when the address can cross a suspension (task-14/task-15)
+# ---------------------------------------------------------------------------
+
+class AddressCrossSuspendRegressionTests(CoTransTestCase):
+    """Taking an address after the last suspension must not promote the object.
+
+    User feedback on ``tests/input7.c``: ``flag = _await ...; if(flag)...;
+    int a=&flag;`` (a pure address expression stored into a never-read automatic
+    local) and ``def = &abc;`` (address taken after the last await) must stay
+    on the stack; ``i`` (address passed in an await argument) is promoted and
+    reported in ``plan.address_escaped``; ``j`` (by value) is not promoted.
+    Addresses that can outlive a suspension (await arguments/object expressions,
+    addresses read anywhere, loop back edges, addresses taken between awaits)
+    are still promoted conservatively.
+    """
+
+    # Mirrors tests/input7.c: `int a = &flag;` comes before the get_data await;
+    # `a` and `def` are never read afterwards (dead address stores).
+    INPUT7_EQUIVALENT = (
+        "_async void test(void)\n"
+        "{\n"
+        "    uint8_t flag = _await wait_topic(&topic, 123);\n"
+        "    if (flag) {\n"
+        '        printf("timeout\\n");\n'
+        "    }\n"
+        "    int a = &flag;\n"
+        "\n"
+        "    uint32_t i;\n"
+        "    uint8_t j = 0;\n"
+        "    _await get_data(j, &i);\n"
+        "\n"
+        "    int abc = 0;\n"
+        "    int *def;\n"
+        "    def = &abc;\n"
+        "\n"
+        '    printf("over\\n");\n'
+        "}\n"
+    )
+
+    def test_input7_equivalence_addresses_after_last_await_stay_on_stack(self):
+        result = self.assert_ok(self.INPUT7_EQUIVALENT, "input7.c")
+        plan = self.plan(result)
+        # Only `i` has its address passed into an await call argument.  The
+        # dead address stores `a = &flag` and `def = &abc` are never read and
+        # do not escape across the get_data suspension.
+        self.assert_promoted(plan, {"i"})
+        self.assertEqual(
+            set(plan.address_escaped),
+            {"i"},
+            "address_escaped must only list objects whose address can cross a suspension",
+        )
+        self.assertEqual(frame_field_names(plan), ["i"])
+        for name in ("flag", "a", "j", "abc", "def"):
+            self.assert_no_frame_access(result.coro_source, name)
+        cleaned = active_c_text(result.coro_source)
+        self.assertRegex(
+            cleaned,
+            r"_co_get_data\s*\(\s*co\s*,\s*NULL\s*,\s*j\s*,\s*&\s*_ctxgen_priv->i\s*\)\s*;",
+            "i is passed by address into the await call; j is passed by value and stays on the stack",
+        )
+        self.assertRegex(cleaned, r"uint8_t\s+flag\s*=")
+        self.assertRegex(cleaned, r"int\s+a\s*=\s*&\s*flag\s*;")
+        self.assertRegex(cleaned, r"uint8_t\s+j\s*=\s*0\s*;")
+        self.assertRegex(cleaned, r"int\s+abc\s*=\s*0\s*;")
+        self.assertRegex(cleaned, r"int\s*\*\s*def\s*;")
+        self.assertRegex(cleaned, r"def\s*=\s*&\s*abc\s*;")
+        self.assert_steps_invariants(result, plan)
+
+    def test_user_fixture_input7_translates_without_overpromoting(self):
+        """Translate the user's tests/input7.c read-only; it must match the contract."""
+        fixture = TESTS_DIR / "input7.c"
+        self.assertTrue(fixture.is_file(), "user fixture tests/input7.c must exist")
+        source = fixture.read_text(encoding="utf-8")
+        result = self.assert_ok(source, "input7.c")
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"i"})
+        self.assertEqual(set(plan.address_escaped), {"i"})
+        self.assertEqual(frame_field_names(plan), ["i"])
+        for name in ("flag", "a", "j", "abc", "def"):
+            self.assert_no_frame_access(result.coro_source, name)
+        self.assertEqual([step_attr(step, "callee") for step in plan.steps], ["wait_topic", "get_data"])
+        self.assertEqual(step_numbers(plan), [1, 2])
+        # Comments inside the async body stay verbatim in the implementation.
+        for comment in (
+            "// flag 不应该被提升",
+            "// i 应该被提升，j 不应该被提升",
+            "// abc 不应该被提升",
+        ):
+            self.assertIn(comment, result.coro_source)
+            self.assertIn(comment, callback_body(result.coro_source, "test"))
+        self.assert_steps_invariants(result, plan)
+
+    def test_dead_address_store_to_never_read_pointer_does_not_escape(self):
+        # A pointer initialized with &x but never read is a dead store: the
+        # address cannot escape, so x stays on the stack.  Reading the pointer
+        # anywhere keeps the conservative escape (covered by
+        # test_pointer_aliasing_before_await_promotes_the_target).
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int x = 0;\n"
+            "    int *p = &x;\n"
+            "    _await tick();\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(plan, set())
+        self.assertEqual(set(plan.address_escaped), set())
+        self.assert_no_frame_access(result.coro_source, "x")
+        self.assert_no_frame_access(result.coro_source, "p")
+        cleaned = active_c_text(result.coro_source)
+        self.assertRegex(cleaned, r"int\s+x\s*=\s*0\s*;")
+        self.assertRegex(cleaned, r"int\s*\*\s*p\s*=\s*&\s*x\s*;")
+        self.assert_steps_invariants(result, plan)
+
+    @staticmethod
+    def _get_data_source(before: list[str], after: list[str]) -> str:
+        """Build a task shaped like input7: flag await, carrier, get_data(j,&i)."""
+        lines = [
+            "_async void task(void)",
+            "{",
+            "    uint8_t flag = _await wait_topic(&topic, 123);",
+        ]
+        lines.extend("    " + line for line in before)
+        lines.extend(
+            [
+                "    uint32_t i;",
+                "    uint8_t j = 0;",
+                "    _await get_data(j, &i);",
+            ]
+        )
+        lines.extend("    " + line for line in after)
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    def test_read_address_carriers_keep_conservative_escape(self):
+        # Dead-store refinement only applies to address values that are never
+        # read.  Reading the carrier (directly, by-value, or by dereference)
+        # keeps the conservative escape event, so flag is promoted.
+        cases = [
+            (
+                "pointer-read-after-await",
+                ["uint8_t *p = &flag;"],
+                ["use(p);"],
+                {"flag", "p", "i"},
+                {"flag", "i"},
+                ["j"],
+            ),
+            (
+                "integer-carrier-read-by-value",
+                ["int a = &flag;", "use(a);"],
+                [],
+                {"flag", "i"},
+                {"flag", "i"},
+                ["a", "j"],
+            ),
+            (
+                "pointer-subscript-read",
+                ["uint8_t *p = &flag;", "p[0] = 1;"],
+                [],
+                {"flag", "i"},
+                {"flag", "i"},
+                ["p", "j"],
+            ),
+        ]
+        for name, before, after, expected_promoted, expected_escaped, not_promoted in cases:
+            with self.subTest(case=name):
+                source = self._get_data_source(before, after)
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, expected_promoted)
+                self.assertEqual(
+                    set(plan.address_escaped),
+                    expected_escaped,
+                    "a read address carrier keeps the conservative escape of the target",
+                )
+                for variable in expected_promoted:
+                    self.assert_frame_access(result.coro_source, variable)
+                for variable in not_promoted:
+                    self.assert_no_frame_access(result.coro_source, variable)
+                self.assert_steps_invariants(result, plan)
+
+    def test_unread_dead_address_values_do_not_escape(self):
+        cases = [
+            ("pointer-never-read", ["uint8_t *p = &flag;"], ["flag", "p", "j"]),
+            ("integer-cast-never-read", ["int a = (int)&flag;"], ["flag", "a", "j"]),
+        ]
+        for name, before, dead_locals in cases:
+            with self.subTest(case=name):
+                source = self._get_data_source(before, [])
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, {"i"})
+                self.assertEqual(set(plan.address_escaped), {"i"})
+                self.assert_frame_access(result.coro_source, "i")
+                for variable in dead_locals:
+                    self.assert_no_frame_access(result.coro_source, variable)
+                self.assert_steps_invariants(result, plan)
+
+    def test_subscript_side_effect_address_events_are_not_swallowed(self):
+        # The dead-store refinement must not suppress address events when the
+        # subscript itself has side effects (calls, assignments, increments).
+        cases = [
+            (
+                "call-in-subscript",
+                "int arr[4];\n    int a = &arr[side(&arr)];\n    _await tick();\n",
+                ["a"],
+            ),
+            (
+                "assignment-comma-in-subscript",
+                "int arr[4];\n    int *gp = 0;\n    int a = &arr[(gp = &arr, 0)];\n    _await tick();\n",
+                ["a", "gp"],
+            ),
+            (
+                "postincrement-in-subscript",
+                "int arr[4];\n    int i = 0;\n    int a = &arr[i++];\n    _await tick();\n",
+                ["a", "i"],
+            ),
+        ]
+        for name, body, other_locals in cases:
+            with self.subTest(case=name):
+                source = "_async void task(void)\n{\n    " + body + "}\n"
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, {"arr"})
+                self.assertEqual(set(plan.address_escaped), {"arr"})
+                self.assert_frame_access(result.coro_source, "arr")
+                self.assertRegex(active_c_text(result.coro_source), r"&\s*_ctxgen_priv->arr\s*\[")
+                for variable in other_locals:
+                    self.assert_no_frame_access(result.coro_source, variable)
+                self.assert_steps_invariants(result, plan)
+
+    def test_address_taken_after_last_await_is_not_promoted_or_escaped(self):
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    unsigned char flag = _await wait_topic();\n"
+            "    if (flag) {\n"
+            "        use(1);\n"
+            "    }\n"
+            "    unsigned char *p = &flag;\n"
+            "    use(p);\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(plan, set())
+        self.assertEqual(set(plan.address_escaped), set(), "no address crosses a suspension here")
+        self.assert_no_frame_access(result.coro_source, "flag")
+        self.assert_no_frame_access(result.coro_source, "p")
+        cleaned = active_c_text(result.coro_source)
+        self.assertRegex(cleaned, r"unsigned\s+char\s+flag\s*=")
+        self.assertRegex(cleaned, r"unsigned\s+char\s*\*\s*p\s*=\s*&\s*flag\s*;")
+        self.assertRegex(cleaned, r"use\s*\(\s*p\s*\)\s*;")
+        self.assert_steps_invariants(result, plan)
+
+    def test_loop_back_edge_bare_address_is_discarded_but_call_argument_escapes(self):
+        # A bare address expression statement discards the value: even though a
+        # loop back edge crosses a suspension, no address can be observed later.
+        for body in ("&x;", "(void)&x;"):
+            with self.subTest(body=body):
+                source = (
+                    "_async void task(int c)\n"
+                    "{\n"
+                    "    int x;\n"
+                    "    while (c) {\n"
+                    "        _await f();\n"
+                    "        " + body + "\n"
+                    "    }\n"
+                    "}\n"
+                )
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(
+                    plan,
+                    set(),
+                    context="a discarded bare &x; value cannot escape across the loop back edge",
+                )
+                self.assertEqual(set(plan.address_escaped), set())
+                self.assert_no_frame_access(result.coro_source, "x")
+                self.assertRegex(active_c_text(result.coro_source), r"int\s+x\s*;")
+                self.assertRegex(active_c_text(result.coro_source), r"&\s*x")
+                self.assert_steps_invariants(result, plan)
+
+        # Passing &x to a function may let the callee retain it; because the loop
+        # back edge suspends, the address can outlive the stack frame.
+        source = (
+            "_async void task(int c)\n"
+            "{\n"
+            "    int x;\n"
+            "    while (c) {\n"
+            "        _await f();\n"
+            "        use(&x);\n"
+            "    }\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(
+            plan,
+            {"x"},
+            context="&x passed to a call can escape across the loop back-edge suspension",
+        )
+        self.assertEqual(set(plan.address_escaped), {"x"})
+        self.assertRegex(active_c_text(result.coro_source), r"&\s*_ctxgen_priv->x")
+        self.assert_steps_invariants(result, plan)
+
+        # Dereferencing &x reads x; it is not a dead pure-address expression.
+        deref = (
+            "_async void task(int c)\n"
+            "{\n"
+            "    int x = 0;\n"
+            "    while (c) {\n"
+            "        _await f();\n"
+            "        *&x;\n"
+            "    }\n"
+            "}\n"
+        )
+        result = self.assert_ok(deref)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"x"})
+        self.assertEqual(set(plan.address_escaped), {"x"})
+        self.assertRegex(active_c_text(result.coro_source), r"&\s*_ctxgen_priv->x")
+        self.assert_steps_invariants(result, plan)
+
+    def test_address_taken_between_awaits_is_promoted(self):
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int x = 0;\n"
+            "    _await tick();\n"
+            "    x = 1;\n"
+            "    int *p = &x;\n"
+            "    use(p);\n"
+            "    _await second();\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"x"}, context="address taken after the first await can cross the second await")
+        self.assertIn("x", plan.address_escaped)
+        self.assertNotIn("p", plan.address_escaped)
+        self.assert_frame_access(result.coro_source, "x")
+        self.assert_steps_invariants(result, plan)
+
+    def test_var_local_address_after_last_await_is_safe(self):
+        cases = [
+            (
+                "assigned-after-await",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    _await tick();\n"
+                "    x = 1;\n"
+                "    int *p = &x;\n"
+                "    use(p);\n"
+                "}\n",
+                "x",
+            ),
+            (
+                "receiver-address-after-last-await",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local uint8_t flag = _await wait_topic();\n"
+                "    if (flag) {\n"
+                "        use(1);\n"
+                "    }\n"
+                "    uint8_t *p = &flag;\n"
+                "    use(p);\n"
+                "}\n",
+                "flag",
+            ),
+            (
+                "bare-address-in-loop",
+                "_async void task(int c)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    while (c) {\n"
+                "        _await f();\n"
+                "        &x;\n"
+                "    }\n"
+                "}\n",
+                "x",
+            ),
+            (
+                "void-cast-address-in-loop",
+                "_async void task(int c)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    while (c) {\n"
+                "        _await f();\n"
+                "        (void)&x;\n"
+                "    }\n"
+                "}\n",
+                "x",
+            ),
+            (
+                "call-argument-after-last-await",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    _await tick();\n"
+                "    x = 1;\n"
+                "    use(&x);\n"
+                "}\n",
+                "x",
+            ),
+        ]
+        for name, source, safe_local in cases:
+            with self.subTest(case=name):
+                result = self.assert_ok(source)
+                plan = self.plan(result)
+                self.assert_promoted(plan, set())
+                self.assertIn(safe_local, plan.liveness_safe_locals)
+                self.assertEqual(set(plan.address_escaped), set(), "address taken after the last await cannot cross a suspension")
+                self.assert_no_frame_access(result.coro_source, safe_local)
+                self.assertNotIn("_var_local", active_c_text(result.coro_source))
+                self.assert_steps_invariants(result, plan)
+
+    def test_var_local_real_cross_suspend_address_still_rejected(self):
+        cases = [
+            (
+                "before-later-await",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 1;\n"
+                "    int *p = &x;\n"
+                "    use(p);\n"
+                "    _await tick();\n"
+                "}\n",
+            ),
+            (
+                "in-await-argument",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 1;\n"
+                "    _await fill(&x);\n"
+                "}\n",
+            ),
+            (
+                "loop-back-edge",
+                "_async void task(int c)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    while (c) {\n"
+                "        _await f();\n"
+                "        use(&x);\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "between-awaits",
+                "_async void task(void)\n"
+                "{\n"
+                "    _var_local int x = 0;\n"
+                "    _await tick();\n"
+                "    x = 1;\n"
+                "    int *p = &x;\n"
+                "    use(p);\n"
+                "    _await second();\n"
+                "}\n",
+            ),
+        ]
+        for name, source in cases:
+            with self.subTest(case=name):
+                self.assert_error(source, "E3007")
+
+
+# ---------------------------------------------------------------------------
+# Array address escape follows the cross-suspension event model (task-14/task-15)
+# ---------------------------------------------------------------------------
+
+class ArrayAddressEscapePrecisionTests(CoTransTestCase):
+    """Array decay/subscript is an escape event only when it can cross a suspend.
+
+    Per task-14: an array used (subscript/decay/address) before a later await is
+    promoted (E3007 for ``_var_local``); an unused array, an array only used
+    after the last await, and ``sizeof(array)`` are not address-escaped.  An
+    array used only by liveness after an await is promoted without being listed
+    in ``address_escaped``.
+    """
+
+    def test_array_used_before_await_decays_and_escapes(self):
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int buf[4];\n"
+            "    buf[0] = 1;\n"
+            "    _await tick();\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"buf"})
+        self.assertEqual(set(plan.address_escaped), {"buf"})
+        self.assertEqual(frame_field_names(plan), ["buf"])
+        self.assert_frame_access(result.coro_source, "buf")
+        self.assertRegex(active_c_text(result.coro_source), r"_ctxgen_priv->buf\s*\[\s*0\s*\]\s*=\s*1\s*;")
+        self.assert_steps_invariants(result, plan)
+
+        varlocal = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _var_local int buffer[4];\n"
+            "    buffer[0] = 1;\n"
+            "    _await tick();\n"
+            "}\n"
+        )
+        self.assert_error(varlocal, "E3007")
+
+    def test_unused_and_after_await_array_usage_do_not_escape(self):
+        unused = "_async void task(void)\n{\n    int buf[4];\n    _await tick();\n}\n"
+        result = self.assert_ok(unused)
+        plan = self.plan(result)
+        self.assert_promoted(plan, set())
+        self.assertEqual(set(plan.address_escaped), set())
+        self.assert_no_frame_access(result.coro_source, "buf")
+        self.assertRegex(active_c_text(result.coro_source), r"\bint\s+buf\s*\[\s*4\s*\]\s*;")
+        self.assert_steps_invariants(result, plan)
+
+        used_after = "_async void task(void)\n{\n    int buf[4];\n    _await tick();\n    use(buf);\n}\n"
+        result = self.assert_ok(used_after)
+        plan = self.plan(result)
+        self.assert_promoted(
+            plan,
+            {"buf"},
+            context="used after the await, so promoted by liveness although the decay is after the last await",
+        )
+        self.assertEqual(
+            set(plan.address_escaped),
+            set(),
+            "decay after the last await does not make the array address-escaped",
+        )
+        self.assert_frame_access(result.coro_source, "buf")
+        self.assert_steps_invariants(result, plan)
+
+        sizeof_case = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int buf[4];\n"
+            "    int n = sizeof(buf);\n"
+            "    _await tick();\n"
+            "    use(n);\n"
+            "}\n"
+        )
+        result = self.assert_ok(sizeof_case)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"n"})
+        self.assertEqual(set(plan.address_escaped), set(), "sizeof(array) is not an address-escape event")
+        self.assert_no_frame_access(result.coro_source, "buf")
+        self.assertRegex(active_c_text(result.coro_source), r"\bint\s+buf\s*\[\s*4\s*\]\s*;")
+        self.assertRegex(active_c_text(result.coro_source), r"sizeof\s*\(\s*buf\s*\)")
+        self.assert_frame_access(result.coro_source, "n")
+        self.assert_steps_invariants(result, plan)
+
+        varlocal_sizeof = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _var_local int buffer[4];\n"
+            "    int n = sizeof(buffer);\n"
+            "    _await tick();\n"
+            "    use(n);\n"
+            "}\n"
+        )
+        result = self.assert_ok(varlocal_sizeof)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"n"})
+        self.assertIn("buffer", plan.liveness_safe_locals)
+        self.assertEqual(set(plan.address_escaped), set())
+        self.assert_no_frame_access(result.coro_source, "buffer")
+        self.assertNotIn("_var_local", active_c_text(result.coro_source))
+        self.assert_steps_invariants(result, plan)
+
+    def test_array_address_in_await_argument_still_escapes(self):
+        source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    int buf[4];\n"
+            "    _await fill(buf);\n"
+            "}\n"
+        )
+        result = self.assert_ok(source)
+        plan = self.plan(result)
+        self.assert_promoted(plan, {"buf"})
+        self.assertIn("buf", plan.address_escaped)
+        self.assertRegex(
+            active_c_text(result.coro_source),
+            r"_co_fill\s*\(\s*co\s*,\s*NULL\s*,\s*_ctxgen_priv->buf\s*\)\s*;",
+        )
+        self.assert_steps_invariants(result, plan)
+
+        varlocal = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _var_local int buffer[4];\n"
+            "    _await fill(buffer);\n"
+            "    use(buffer);\n"
+            "}\n"
+        )
+        self.assert_error(varlocal, "E3007")
 
 
 if __name__ == "__main__":
