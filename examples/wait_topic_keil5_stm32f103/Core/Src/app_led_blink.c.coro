@@ -18,10 +18,17 @@
  * 挂起点: 
  *       step 1: await delay_ticks @ line 31 receiver=(无接收者)
  *       step 2: await delay_ticks @ line 33 receiver=(无接收者)
+ * 
+ * 清理点: 
+ *       (无)
  */
 
 uint8_t _cocb_led_blink(struct coro_stu *co) {
     struct _coval_led_blink *_ctxgen_priv = (struct _coval_led_blink *)co->prv_data;
+
+    if(co->ctx_clean_num & 0x8000){
+        return 0;
+    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_led_blink_1;
@@ -38,6 +45,7 @@ _ctxgen_label_led_blink_1: ;
         #ifdef __ctx_customize_retval_delay_ticks
         (void)__ctx_customize_retval_delay_ticks(co);
         #endif
+        if(co->son != NULL) co->son->father = NULL;
         #ifndef __ctx_customize_no_free_delay_ticks
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -54,6 +62,7 @@ _ctxgen_label_led_blink_2: ;
         #ifdef __ctx_customize_retval_delay_ticks
         (void)__ctx_customize_retval_delay_ticks(co);
         #endif
+        if(co->son != NULL) co->son->father = NULL;
         #ifndef __ctx_customize_no_free_delay_ticks
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -62,6 +71,7 @@ _ctxgen_label_led_blink_2: ;
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
     }
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -108,6 +118,7 @@ struct coro_stu* _co_led_blink(struct coro_stu *father, struct coro_stu *co, uin
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;

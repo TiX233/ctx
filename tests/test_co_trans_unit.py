@@ -634,15 +634,29 @@ class PublicApiTests(CoTransTestCase):
         bad_source = "_async void task(void)\n{\n    if (_await tick()) { }\n}\n"
         with temp_workspace() as workspace:
             source_path = write_source(workspace, "bad.c", bad_source)
+            original = source_path.read_bytes()
             coro_path, header_path = expected_outputs(source_path)
             coro_path.write_text("OLD CORO\n", encoding="utf-8", newline="")
             header_path.write_text("OLD HEADER\n", encoding="utf-8", newline="")
-            before = snapshot_tree(workspace)
             returncode, stdout, stderr = run_main_in_process(self.translator, [str(source_path)])
             self.assertEqual(returncode, 1)
+            self.assertEqual(stdout.strip(), "", "single-file failure must keep stdout empty")
             self.assertNotIn("Generated:", stdout)
             self.assertIn("E3005", stderr)
-            self.assertEqual(snapshot_tree(workspace), before, "failed translation must not write or remove any file")
+            self.assertEqual(source_path.read_bytes(), original, "source file must never be modified")
+            for path in (coro_path, header_path):
+                text = path.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("/* CTX_CO_TRANSLATION_FAILED"),
+                                f"{path.name} must be a poison output:\n{text[:300]}")
+                self.assertIn("#error", text)
+                self.assertIn("E3005", text)
+                self.assertNotIn("OLD CORO", text)
+                self.assertNotIn("OLD HEADER", text)
+            self.assertEqual(
+                sorted(p.name for p in workspace.iterdir()),
+                ["bad.c", "bad.c.coro", "bad.c.coro.h"],
+                "failed translation must leave only the source and the two poison outputs",
+            )
 
     def test_main_api_check_mode_writes_nothing(self):
         with temp_workspace() as workspace:
@@ -652,6 +666,229 @@ class PublicApiTests(CoTransTestCase):
             coro_path, header_path = expected_outputs(source_path)
             self.assertFalse(coro_path.exists())
             self.assertFalse(header_path.exists())
+
+
+class FailurePoisonTests(CoTransTestCase):
+    """Translation-stage failures poison both outputs; read/check paths stay read-only."""
+
+    BAD_SOURCE = "_async void task(void)\n{\n    if (_await tick()) {\n        return;\n    }\n}\n"
+    GOOD_SOURCE = (
+        "_async void task(void)\n"
+        "{\n"
+        "    _var_frame int value = _await fetch();\n"
+        "    use(value);\n"
+        "}\n"
+    )
+    POISON_PREFIX = "/* CTX_CO_TRANSLATION_FAILED"
+
+    def _file_error(self, callable_, code: str):
+        with self.assertRaises(self.TranslationError) as caught:
+            callable_()
+        diags = list(caught.exception.diagnostics)
+        self.assertTrue(
+            any(d.code == code for d in diags),
+            f"expected {code}, got {[(d.code, d.line, d.message[:80]) for d in diags]}",
+        )
+        return diags
+
+    def _assert_poisoned(self, source_path, *, code=None, extras=(), old=()):
+        coro, header = expected_outputs(source_path)
+        for path in (coro, header):
+            self.assertTrue(path.is_file(), f"expected poison output: {path}")
+            text = path.read_text(encoding="utf-8")
+            self.assertTrue(
+                text.startswith(self.POISON_PREFIX),
+                f"{path.name} must start with the poison marker:\n{text[:300]}",
+            )
+            self.assertIn("#error", text, f"{path.name} must contain #error:\n{text[:800]}")
+            error_lines = [line for line in text.splitlines() if line.lstrip().startswith("#error")]
+            self.assertTrue(error_lines, f"{path.name} has no #error line")
+            self.assertRegex(
+                text,
+                r"previous output has been replaced|old generated output|replaced|替换",
+                f"{path.name} must explain that the old output was replaced",
+            )
+            if code is not None:
+                self.assertIn(code, text, f"{path.name} must mention {code}")
+                self.assertTrue(
+                    any(code in line for line in error_lines),
+                    f"{path.name} #error line must carry the primary diagnostic code {code}",
+                )
+            for needle in extras:
+                self.assertIn(needle, text, f"{path.name} must mention {needle!r}")
+            for stale in old:
+                self.assertNotIn(stale, text, f"{path.name} still contains {stale!r}")
+
+    def _assert_no_temp(self, workspace):
+        leftovers = [
+            p.name for p in workspace.rglob("*")
+            if p.is_file() and (p.name.endswith(".tmp") or ".tmp." in p.name)
+        ]
+        self.assertEqual(leftovers, [], f"temporary files left behind: {leftovers}")
+
+    def test_poison_marker_constant_is_public(self):
+        marker = getattr(self.translator, "POISON_MARKER", None)
+        self.assertIsInstance(marker, str, "co_trans must expose a public POISON_MARKER constant")
+        self.assertTrue(
+            marker == "CTX_CO_TRANSLATION_FAILED"
+            or marker.startswith("/* CTX_CO_TRANSLATION_FAILED"),
+            f"POISON_MARKER must identify the CTX_CO_TRANSLATION_FAILED poison marker, got {marker!r}",
+        )
+        self.assertIn("POISON_MARKER", getattr(self.translator, "__all__", []),
+                      "POISON_MARKER must be part of the public API (__all__)")
+
+    def test_translate_file_failure_poisons_outputs_and_raises(self):
+        with temp_workspace() as workspace:
+            bad = write_source(workspace, "bad.c", self.BAD_SOURCE)
+            original = bad.read_bytes()
+            coro, header = expected_outputs(bad)
+            coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            diags = self._file_error(lambda: self.translator.translate_file(str(bad)), "E3005")
+            self.assertTrue(any("bad.c" in d.file for d in diags), diags)
+            self._assert_poisoned(
+                bad, code="E3005",
+                extras=("bad.c:3:9",), old=("OLD CORO", "OLD HEADER"),
+            )
+            self.assertEqual(bad.read_bytes(), original, "source file must never be modified")
+            self.assertEqual(
+                sorted(p.name for p in workspace.iterdir()),
+                ["bad.c", "bad.c.coro", "bad.c.coro.h"],
+            )
+            self._assert_no_temp(workspace)
+
+    def test_translate_file_check_failure_is_read_only(self):
+        with temp_workspace() as workspace:
+            bad = write_source(workspace, "check_bad.c", self.BAD_SOURCE)
+            coro, header = expected_outputs(bad)
+            coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            before = snapshot_tree(workspace)
+            self._file_error(
+                lambda: self.translator.translate_file(str(bad), check=True), "E3005"
+            )
+            self.assertEqual(snapshot_tree(workspace), before,
+                             "check=True failure must not write/poison/delete anything")
+            self.assertEqual(coro.read_text(encoding="utf-8"), "OLD CORO\n")
+            self.assertEqual(header.read_text(encoding="utf-8"), "OLD HEADER\n")
+
+            fresh = write_source(workspace, "fresh_bad.c", self.BAD_SOURCE)
+            f_coro, f_header = expected_outputs(fresh)
+            before = snapshot_tree(workspace)
+            self._file_error(
+                lambda: self.translator.translate_file(str(fresh), check=True), "E3005"
+            )
+            self.assertEqual(snapshot_tree(workspace), before)
+            self.assertFalse(f_coro.exists())
+            self.assertFalse(f_header.exists())
+            self._assert_no_temp(workspace)
+
+    def test_translate_file_read_and_decode_errors_never_poison(self):
+        with temp_workspace() as workspace:
+            missing = workspace / "missing.c"
+            m_coro, m_header = expected_outputs(missing)
+            m_coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            m_header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            before = snapshot_tree(workspace)
+            self._file_error(
+                lambda: self.translator.translate_file(str(missing)), "E1001"
+            )
+            self.assertEqual(snapshot_tree(workspace), before,
+                             "missing input must not poison or delete existing outputs")
+            self.assertNotIn(self.POISON_PREFIX, m_coro.read_text(encoding="utf-8"))
+            self.assertNotIn(self.POISON_PREFIX, m_header.read_text(encoding="utf-8"))
+
+            binary = workspace / "binary.c"
+            binary.write_bytes(b"_async void task(void)\n{\n    /* \xff\xfe */\n}\n")
+            b_coro, b_header = expected_outputs(binary)
+            b_coro.write_text("OLD BINARY CORO\n", encoding="utf-8", newline="")
+            b_header.write_text("OLD BINARY HEADER\n", encoding="utf-8", newline="")
+            before = snapshot_tree(workspace)
+            self._file_error(
+                lambda: self.translator.translate_file(str(binary)), "E1001"
+            )
+            self.assertEqual(snapshot_tree(workspace), before,
+                             "decode error must not poison or delete existing outputs")
+            self.assertNotIn(self.POISON_PREFIX, b_coro.read_text(encoding="utf-8"))
+            self.assertNotIn(self.POISON_PREFIX, b_header.read_text(encoding="utf-8"))
+            self._assert_no_temp(workspace)
+
+    def test_translate_file_success_replaces_poison_outputs(self):
+        with temp_workspace() as workspace:
+            source = write_source(workspace, "recover.c", self.BAD_SOURCE)
+            self._file_error(lambda: self.translator.translate_file(str(source)), "E3005")
+            self._assert_poisoned(source, code="E3005")
+            write_source(workspace, "recover.c", self.GOOD_SOURCE)
+            result = self.translator.translate_file(str(source))
+            self.assertTrue(result.generated)
+            coro, header = expected_outputs(source)
+            coro_text = coro.read_text(encoding="utf-8")
+            header_text = header.read_text(encoding="utf-8")
+            self.assertNotIn(self.POISON_PREFIX, coro_text)
+            self.assertNotIn("#error", coro_text)
+            self.assertNotIn(self.POISON_PREFIX, header_text)
+            self.assertNotIn("#error", header_text)
+            self.assertTrue(coro_text.startswith('#include "recover.c.coro.h"'))
+            self.assertRegex(header_text, r"^#ifndef CTX_CO_")
+            self._assert_no_temp(workspace)
+
+    def test_process_wrapper_poisons_on_failure(self):
+        with temp_workspace() as workspace:
+            bad = write_source(workspace, "legacy.c", self.BAD_SOURCE)
+            coro, header = expected_outputs(bad)
+            coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            self._file_error(lambda: self.translator.process(str(bad)), "E3005")
+            self._assert_poisoned(
+                bad, code="E3005", old=("OLD CORO", "OLD HEADER")
+            )
+            self._assert_no_temp(workspace)
+
+    def test_translate_source_failure_writes_no_files_or_poison(self):
+        with temp_workspace() as workspace:
+            snapshot = snapshot_tree(workspace)
+            self._file_error(
+                lambda: self.translator.translate_source(self.BAD_SOURCE, "source_only.c"),
+                "E3005",
+            )
+            self.assertEqual(snapshot_tree(workspace), snapshot,
+                             "translate_source is pure and must not poison/write files")
+            self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_main_api_check_failure_is_read_only(self):
+        with temp_workspace() as workspace:
+            bad = write_source(workspace, "main_check_bad.c", self.BAD_SOURCE)
+            coro, header = expected_outputs(bad)
+            coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            before = snapshot_tree(workspace)
+            returncode, stdout, stderr = run_main_in_process(
+                self.translator, [str(bad), "--check"]
+            )
+            self.assertEqual(returncode, 1)
+            self.assertEqual(stdout.strip(), "")
+            self.assertIn("E3005", stderr)
+            self.assertEqual(snapshot_tree(workspace), before,
+                             "main --check failure must leave poison/old outputs untouched")
+            self.assertNotIn(self.POISON_PREFIX, coro.read_text(encoding="utf-8"))
+
+    def test_main_api_quiet_failure_poisons_with_empty_stdout(self):
+        with temp_workspace() as workspace:
+            bad = write_source(workspace, "main_quiet_bad.c", self.BAD_SOURCE)
+            coro, header = expected_outputs(bad)
+            coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+            header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+            returncode, stdout, stderr = run_main_in_process(
+                self.translator, [str(bad), "--quiet"]
+            )
+            self.assertEqual(returncode, 1)
+            self.assertEqual(stdout, "", "--quiet failure must keep stdout empty")
+            self.assertIn("E3005", stderr)
+            self._assert_poisoned(
+                bad, code="E3005", extras=("main_quiet_bad.c:3:9",),
+                old=("OLD CORO", "OLD HEADER"),
+            )
+            self._assert_no_temp(workspace)
 
 
 def run_main_in_process(translator, argv: list[str]) -> tuple[int, str, str]:

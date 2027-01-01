@@ -10,6 +10,22 @@
 //
 // V2.2 更新内容：2026年9月7日
 //      增加多核下暂停/恢复任务标志位
+//
+// V2.3 更新内容：2027年1月1日
+//      增加 _scope { ... } _clean { ... } 任务安全取消翻译
+//      运行时字段为 co->ctx_clean_num（不是 co->clean）
+//      仅 has_suspend=true 的 scope 参与取消状态机；标签为 _ctxgen_clean_<函数名>_<路径>
+//      支持 return / 跨 scope break、continue / 离开 scope 的 goto 的 finally 清理
+//      详细规则、限制与设计讨论见 docs/任务安全取消_实现说明.md
+//
+// clean 规则摘要：
+//      _scope { ... } _clean { ... } 必须成对带花括号，且不能直接作为 if/else/while/do/for/switch 的无花括号子语句；
+//      只有 body 子树含挂起（has_suspend）的 scope 写 ctx_clean_num、生成 clean label/prologue case/末尾分支；
+//      无挂起 scope 仍正常生成并执行 clean，但不参与取消状态机；
+//      _clean 必须同步：禁止 _await/_yield/_async、嵌套 scope/clean、return/goto/用户标签/static/extern/_var_*、越界 break/continue；
+//      本地 if/循环/switch（含自己的 case/default）允许；
+//      可取消 scope 的 clean 引用的入口可见局部强制提升；被 clean 引用的 _var_local 报 E3007；带初始化器的数组强制提升报 E3011；
+//      clean 看到的是挂起时的值；异步获取资源到进入 _scope 之间的 ready 取消窗口见实现说明第 4 节。
 
 
 // _async 函数样例：
@@ -89,23 +105,25 @@ void xxx(void){
 uint8_t _cocb_函数名(struct coro_stu *co){
     struct _coval_函数名 *_prv_data = (struct _coval_函数名 *)co->prv_data;
 
-    if(co->clean & 0x8000){ // 外界要求清理
-        switch(co->clean & 0x7FFF){
-            // 翻译脚本根据实际情况生成跳转
-            case 1: goto _colabel_clean_1;
-            case 2: goto _colabel_clean_1_1;
-            case 3: goto _colabel_clean_1_2;
-            case 4: goto _colabel_clean_2_1;
-            case 5: goto _colabel_clean_2;
+    if(co->ctx_clean_num & 0x8000){ // 外界要求清理（所有 async 函数都有此前缀，包括无 scope 的函数）
+        switch(co->ctx_clean_num & 0x7FFF){
+            // 翻译脚本按源码先序 id 与嵌套路径生成；仅 has_suspend=true 的 scope 出现
+            case 1: goto _ctxgen_clean_函数名_1;
+            case 2: goto _ctxgen_clean_函数名_1_1;
+            case 3: goto _ctxgen_clean_函数名_1_2;
+            case 4: goto _ctxgen_clean_函数名_2;
+            case 5: goto _ctxgen_clean_函数名_2_1;
             // 未在 _scope 块内则直接退出
             default: return 0;
         }
     }
+    // 若函数没有任何 has_suspend scope，则只生成：
+    // if(co->ctx_clean_num & 0x8000){ return 0; }
 
     switch(co->step){
         // xxx 由 1 起
         /* BEGIN: 根据实际情况生成跳转标签 */
-        case xxx: goto _colabel_xxx;
+        case xxx: goto _ctxgen_label_函数名_xxx;
         /* END: 根据实际情况生成跳转标签 */
     }
 
@@ -116,7 +134,7 @@ uint8_t _cocb_函数名(struct coro_stu *co){
     _co_被调用函数名(co, NULL, 被调用函数参数...);
     return 0; // 出让
     // label 必须顶格，便于区分
-_colabel_下一步骤编号:
+_ctxgen_label_函数名_下一步骤编号: ;
     /* BEGIN: 如果用户接收返回值，那么生成这部分 */
     #ifndef __ctx_customize_retval_被调用函数名
     用户接收返回值的变量 = ((struct _coval_被调用函数名 *)(co->son->prv_data))->_coretval_;
@@ -125,6 +143,7 @@ _colabel_下一步骤编号:
     #endif
     /* END: 如果用户接收返回值，那么生成这部分 */
 
+    if(co->son != NULL) co->son->father = NULL; // 必须在 free/no_free 判断之前清除，避免静态/no-free 子对象留下 stale father
     #ifndef __ctx_customize_no_free_被调用函数名
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -138,7 +157,7 @@ _colabel_下一步骤编号:
     co->step = 下一步骤编号;
     _co_被调用函数名(co, 已静态创建好的对象指针, 被调用函数参数...);
     return 0; // 出让
-_colabel_下一步骤编号:
+_ctxgen_label_函数名_下一步骤编号: ;
     /* BEGIN: 如果用户接收返回值，那么生成这部分 */
     #ifndef __ctx_customize_retval_被调用函数名
     用户接收返回值的变量 = ((struct _coval_被调用函数名 *)(co->son->prv_data))->_coretval_;
@@ -146,6 +165,7 @@ _colabel_下一步骤编号:
     用户接收返回值的变量 = __ctx_customize_retval_被调用函数名(co);
     #endif
     /* END: 如果用户接收返回值，那么生成这部分 */
+    if(co->son != NULL) co->son->father = NULL;
     co->son = NULL;
     /* END: 检测到 _await_static 关键字，替换 */
 
@@ -153,19 +173,19 @@ _colabel_下一步骤编号:
     co->step = 下一步骤编号;
     ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒，也就是告诉调度器尽快唤醒
     return 0; // 出让
-_colabel_下一步骤编号:
+_ctxgen_label_函数名_下一步骤编号: ;
     /* END: 检测到 _yield 关键字，替换 */
 
     _scope {
         /* BEGIN: _scope 块起始 */
-        // 起始处插入 clean 编号
-        co->clean = 1;
+        // 仅 has_suspend scope 写取消状态；起始处插入 clean 编号
+        co->ctx_clean_num = 1;
         /* END: _scope 块起始 */
         
         _scope {
             /* BEGIN: _scope 块起始 */
             // 起始处插入 clean 编号
-            co->clean = 2;
+            co->ctx_clean_num = 2;
             /* END: _scope 块起始 */
             
             用户代码();
@@ -173,7 +193,7 @@ _colabel_下一步骤编号:
         } _clean {
             /* BEGIN: _clean 块起始 */
             // _clean 块起始插入 lable
-            _colabel_clean_1_1:
+            _ctxgen_clean_函数名_1_1: ;
             /* END: _clean 块起始 */
 
             用户代码();
@@ -181,8 +201,8 @@ _colabel_下一步骤编号:
             /* BEGIN: _clean 块结尾 */
             // _clean 块结尾插入 goto
             // 跳到外层 _clean 块
-            if(co->clean & 0x8000) goto lable_clean_1;
-            else co->clean = 1; // 设置为父 _scope 块 clean 编号
+            if(co->ctx_clean_num & 0x8000) goto _ctxgen_clean_函数名_1;
+            else co->ctx_clean_num = 1; // 设置为父 _scope 块 clean 编号
             /* END: _clean 块结尾 */
         }
 
@@ -191,7 +211,7 @@ _colabel_下一步骤编号:
     } _clean {
         /* BEGIN: _clean 块起始 */
         // _clean 块起始插入 lable
-        _colabel_clean_1:
+        _ctxgen_clean_函数名_1: ;
         /* END: _clean 块起始 */
 
         用户代码();
@@ -199,29 +219,36 @@ _colabel_下一步骤编号:
         /* BEGIN: _clean 块结尾 */
         // _clean 块结尾插入 goto
         // 跳到外层 _clean 块
-        if(co->clean & 0x8000){
-            co->clean = 0x8000;
+        if(co->ctx_clean_num & 0x8000){
+            co->ctx_clean_num = 0x8000;
             return 0;
         }
-        else co->clean = 0; // 设置为父 _scope 块 clean 编号
+        else co->ctx_clean_num = 0; // 设置为父 _scope 块 clean 编号
         /* END: _clean 块结尾 */
     }
 
+    // 无挂起 scope：不写 ctx_clean_num、无 label/case/high-bit 分支，但正常/早退仍执行 clean。
+    // 早退 finally（return / 跨 scope break、continue / 离开 scope 的 goto）先内联被退出
+    // scope 的 clean（内→外，独立 { } 包裹），再恢复目标层最近活动 has_suspend scope id/0。
+    // 跨 scope 的 break/continue 因 _scope 宏(do...while(0))会捕获字面 break/continue，
+    // 改写为 goto _ctxgen_break_<函数名>_<n> / _ctxgen_continue_<函数名>_<n>（仅被引用时输出）。
+
     /* 如果本函数是 void 类型：*/
     /* BEGIN: 检测到用户 return，替换 */
-    goto _colabel_end;
+    goto _ctxgen_end_函数名;
     /* END: 检测到用户 return，替换 */
 
     /* 如果本函数是非 void 返回类型：*/
     /* BEGIN: 检测到用户 return xxx; 替换 */
     _prv_data->_coretval_ = xxx;
-    goto _colabel_end;
+    goto _ctxgen_end_函数名;
     /* END: 检测到用户 return xxx; 替换 */
 
 
     // 在函数最后插入收尾操作
-_colabel_end:
+_ctxgen_end_函数名: ;
     // co->step = 0; // 复位状态机
+    // co->ctx_clean_num = 0;
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
         ctx_mem_free(co);

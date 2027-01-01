@@ -11,6 +11,7 @@ compare).  Four sources are covered:
 * ``examples/mutex_cmake_win/main.c``   -> task_1, task_2, task_3
 * ``examples/wait_topic_keil5_stm32f103/Core/Src/app_btn.c``      -> btn_check
 * ``examples/wait_topic_keil5_stm32f103/Core/Src/app_led_blink.c`` -> led_blink
+* ``examples/clean_cmake_win/main.c``    -> data_send, task_normal, task_destoryer
 
 Every case is checked for:
 
@@ -34,6 +35,11 @@ are never executed: their schedulers never return and they rely on real wall
 clock time.  The Keil sources need the STM32 HAL/CMSIS toolchain and are
 therefore only translated and structurally checked.
 
+The clean example is checked for its ``_scope``/``_clean`` state machine too:
+prologue on every callback (including the scope-free task_destoryer), case id
+mapping to the scope's own nested-path label, wrapper/end resets, and strict
+compile-only against the real ctx/mutex/ltx headers.
+
 One extra lightweight integration regression covers ``ctx/coro_build.py``:
 the two Keil sources and ``coro_list.txt`` are copied into a temporary
 directory (keeping the list's ``Core/Src/...`` layout), ``coro_build.py
@@ -50,10 +56,12 @@ Run with::
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,10 +82,12 @@ from co_testlib import (  # noqa: E402
     run_command,
     snapshot_tree,
     temp_workspace,
+    write_source,
 )
 
 EVENTS_DIR = REPO_ROOT / "examples" / "events_cmake_win"
 MUTEX_DIR = REPO_ROOT / "examples" / "mutex_cmake_win"
+CLEAN_DIR = REPO_ROOT / "examples" / "clean_cmake_win"
 KEIL_ROOT = REPO_ROOT / "examples" / "wait_topic_keil5_stm32f103"
 KEIL_SRC_DIR = KEIL_ROOT / "Core" / "Src"
 KEIL_LIST = KEIL_ROOT / "coro_list.txt"
@@ -123,6 +133,20 @@ EXAMPLES = (
         ),
         watched_dir=MUTEX_DIR,
         compile_kind="mutex",
+    ),
+    ExampleCase(
+        name="clean",
+        source=CLEAN_DIR / "main.c",
+        support_entries=("main.h", "ltx_config"),
+        expected_functions=("data_send", "task_normal", "task_destoryer"),
+        expected_coro_patterns=(
+            "_co_ctx_mutex_take(",
+            "_co_wait_topic(",
+            "_co_delay_ticks(",
+            "_co_data_send(",
+        ),
+        watched_dir=CLEAN_DIR,
+        compile_kind="clean",
     ),
     ExampleCase(
         name="keil_btn",
@@ -439,6 +463,164 @@ class ExampleTranslationTests(unittest.TestCase):
                 msg="the bitwise-& expressions should be preserved",
             )
 
+    def test_clean_example_has_scope_clean_state_machine(self) -> None:
+        """The clean example must translate its _scope/_clean pairs into the cancel state machine."""
+        example = self._example("clean")
+        with temp_workspace(prefix="co_trans_example_clean_") as workspace:
+            _coro, _header, _header_text, coro_text = self._translate(example, workspace)
+            active = _strip_c_non_code(coro_text)
+
+            def callback(fn: str) -> str:
+                match = re.search(
+                    rf"uint8_t\s+_cocb_{re.escape(fn)}\s*\([^)]*\)\s*\{{(.*?)\n\}}",
+                    coro_text,
+                    re.S,
+                )
+                self.assertIsNotNone(match, msg=f"missing _cocb_{fn}")
+                assert match is not None
+                return _strip_c_non_code(match.group(1))
+
+            # Every callback has the clean high-bit guard before its step switch.
+            for fn in ("data_send", "task_normal", "task_destoryer"):
+                with self.subTest(function=fn):
+                    body = callback(fn)
+                    highbit = re.search(
+                        r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)", body
+                    )
+                    self.assertIsNotNone(highbit, msg=f"_cocb_{fn} lacks the clean prologue")
+                    assert highbit is not None
+                    step_switch = re.search(r"switch\s*\(\s*co->step\s*\)", body)
+                    if fn != "task_destoryer":
+                        self.assertIsNotNone(step_switch, msg=f"_cocb_{fn} lacks the step switch")
+                    if step_switch is not None:
+                        self.assertLess(
+                            highbit.start(), step_switch.start(),
+                            msg=f"_cocb_{fn}: clean prologue must precede the step switch",
+                        )
+
+            # task_destoryer has no _scope and must only return 0 on cancellation.
+            destoryer = callback("task_destoryer")
+            self.assertRegex(
+                destoryer,
+                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*return\s+0\s*;\s*\}",
+                msg="task_destoryer has no scope but still needs its clean prefix",
+            )
+            self.assertNotIn("_ctxgen_clean_task_destoryer_", active)
+            self.assertNotRegex(
+                destoryer,
+                r"ctx_clean_num\s*&\s*0x7FFF",
+                msg="a scope-free callback must not emit a clean case switch",
+            )
+
+            # data_send: one top-level scope, id 1 -> path 1.
+            data_send = callback("data_send")
+            self.assertEqual(
+                re.findall(
+                    r"case\s+(\d+)\s*:\s*goto\s+(_ctxgen_clean_data_send_\w+)\s*;",
+                    data_send,
+                ),
+                [("1", "_ctxgen_clean_data_send_1")],
+            )
+            self.assertRegex(
+                data_send,
+                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*"
+                r"co->ctx_clean_num\s*=\s*0x8000\s*;\s*return\s+0\s*;\s*\}\s*else\s*"
+                r"co->ctx_clean_num\s*=\s*0\s*;",
+            )
+            self.assertRegex(
+                data_send, r"co->ctx_clean_num\s*=\s*1\s*;",
+                msg="data_send must set clean id 1 when entering its scope",
+            )
+
+            # task_normal: id 1 = first top-level scope (1), id 2 = second
+            # top-level scope (2), id 3 = its nested scope (2_1).  In
+            # particular case 2 must jump to label 2 and case 3 to label 2_1
+            # (the template example had 4/5 swapped).
+            task_normal = callback("task_normal")
+            self.assertEqual(
+                re.findall(
+                    r"case\s+(\d+)\s*:\s*goto\s+(_ctxgen_clean_task_normal_\w+)\s*;",
+                    task_normal,
+                ),
+                [
+                    ("1", "_ctxgen_clean_task_normal_1"),
+                    ("2", "_ctxgen_clean_task_normal_2"),
+                    ("3", "_ctxgen_clean_task_normal_2_1"),
+                ],
+                msg="task_normal clean cases must map source-order ids to nested-path labels",
+            )
+            self.assertEqual(task_normal.count("_ctxgen_clean_task_normal_1:"), 1)
+            self.assertEqual(task_normal.count("_ctxgen_clean_task_normal_2:"), 1)
+            self.assertEqual(task_normal.count("_ctxgen_clean_task_normal_2_1:"), 1)
+            self.assertRegex(
+                task_normal,
+                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*"
+                r"co->ctx_clean_num\s*=\s*0x8000\s*;\s*return\s+0\s*;\s*\}\s*else\s*"
+                r"co->ctx_clean_num\s*=\s*0\s*;",
+            )
+            # The nested scope's normal end jumps back to its parent label 2.
+            self.assertRegex(
+                task_normal,
+                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*goto\s+"
+                r"_ctxgen_clean_task_normal_2\s*;\s*else\s*co->ctx_clean_num\s*=\s*2\s*;",
+                msg="nested scope 2_1 must return to the outer clean label 2 / id 2",
+            )
+
+            # Macros and resets survive; no stale events output may leak in.
+            self.assertEqual(len(re.findall(r"\b_scope\s*\{", active)), 4)
+            self.assertEqual(len(re.findall(r"\b_clean\s*\{", active)), 4)
+            for fn in ("data_send", "task_normal", "task_destoryer"):
+                wrapper = re.search(
+                    rf"struct\s+coro_stu\s*\*\s*_co_{re.escape(fn)}\s*\([^)]*\)\s*\{{(.*?)\n\}}",
+                    coro_text,
+                    re.S,
+                )
+                self.assertIsNotNone(wrapper, msg=f"missing wrapper _co_{fn}")
+                assert wrapper is not None
+                wrapper_code = _strip_c_non_code(wrapper.group(1))
+                self.assertRegex(
+                    wrapper_code, r"->ctx_clean_num\s*=\s*0\s*;",
+                    msg=f"_co_{fn} must initialize ctx_clean_num = 0",
+                )
+                self.assertRegex(wrapper_code, r"->step\s*=\s*0\s*;")
+            self.assertNotIn("task_wait_events", coro_text)
+            self.assertNotIn("events_test", coro_text)
+
+    def test_clean_example_committed_outputs_are_regenerated(self) -> None:
+        """The checked-in clean example outputs must contain the new cancellation state machine."""
+        coro_path = CLEAN_DIR / "main.c.coro"
+        header_path = CLEAN_DIR / "main.c.coro.h"
+        self.assertTrue(coro_path.is_file(), msg=f"missing committed clean output: {coro_path}")
+        self.assertTrue(header_path.is_file(), msg=f"missing committed clean header: {header_path}")
+        coro = read_text(coro_path)
+        header = read_text(header_path)
+        self.assertNotIn("_co_task_wait_events", coro,
+                         msg="committed clean output still contains stale events code")
+        for label in (
+            "_ctxgen_clean_data_send_1",
+            "_ctxgen_clean_task_normal_1",
+            "_ctxgen_clean_task_normal_2",
+            "_ctxgen_clean_task_normal_2_1",
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    coro.count(f"{label}:"), 1,
+                    msg=f"committed clean output must define {label} exactly once",
+                )
+        self.assertIn("ctx_clean_num & 0x7FFF", coro,
+                      msg="committed clean output lacks the cancellation switch")
+        self.assertRegex(
+            coro,
+            r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*return\s+0\s*;\s*\}",
+            msg="committed clean output lacks the scope-free task_destoryer prefix",
+        )
+        self.assertEqual(coro.count("_scope {"), 4)
+        self.assertEqual(coro.count("_clean {"), 4)
+        for fn in ("data_send", "task_normal", "task_destoryer"):
+            self.assertIn(f"struct _coval_{fn}", header)
+            self.assertRegex(header, rf"_co_{fn}\s*\(")
+        self.assertIn("main.c.coro.h", coro)
+
     def test_keil_coro_build_list_integration(self) -> None:
         """``coro_build.py --list`` drives ``co_trans.py`` by default and skips up-to-date files."""
         self.assertTrue(CORO_BUILD.is_file(), msg=f"missing coro_build.py: {CORO_BUILD}")
@@ -568,12 +750,146 @@ class ExampleTranslationTests(unittest.TestCase):
             msg="repository Keil example sources/outputs were modified",
         )
 
+    @staticmethod
+    def _coro_build_run(workspace: Path, list_path: Path, *extra: str):
+        return run_command(
+            [sys.executable, str(CORO_BUILD), "--list", str(list_path), *extra],
+            cwd=workspace,
+            timeout=120,
+        )
+
+    def test_coro_build_retries_poisoned_outputs(self) -> None:
+        """A poison marker forces regeneration even when timestamps say up to date."""
+        good_source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _await tick();\n"
+            "}\n"
+        )
+        poison_prefix = "/* CTX_CO_TRANSLATION_FAILED"
+        with temp_workspace(prefix="co_trans_coro_build_poison_") as workspace:
+            source = write_source(workspace, "app.c", good_source)
+            list_path = write_source(workspace, "list.txt", "app.c\n")
+            first = self._coro_build_run(workspace, list_path, "--force")
+            self.assertEqual(
+                first.returncode, 0,
+                f"initial coro_build failed:\n{first.stdout}\n{first.stderr}",
+            )
+            coro, header = expected_outputs(source)
+            self.assertTrue(coro.is_file() and header.is_file())
+            self.assertNotIn(poison_prefix, read_text(coro))
+            self.assertNotIn(poison_prefix, read_text(header))
+
+            # Simulate a previous failed translation: both outputs carry the
+            # poison marker and are newer than the source and translator.
+            poison_text = (
+                "/* CTX_CO_TRANSLATION_FAILED: simulated failure */\n"
+                "#error CTX_CO_TRANSLATION_FAILED\n"
+            )
+            coro.write_text(poison_text, encoding="utf-8", newline="")
+            header.write_text(poison_text, encoding="utf-8", newline="")
+            old_ns = time.time_ns() - 3600_000_000_000
+            os.utime(source, ns=(old_ns, old_ns))
+
+            second = self._coro_build_run(workspace, list_path)
+            self.assertEqual(
+                second.returncode, 0,
+                f"coro_build failed to retry poisoned outputs:\n{second.stdout}\n{second.stderr}",
+            )
+            self.assertIn("[gen ]", second.stdout,
+                          f"poisoned outputs must force regeneration:\n{second.stdout}")
+            self.assertNotIn("[skip]", second.stdout,
+                             f"poisoned outputs must not be treated as up to date:\n{second.stdout}")
+            self.assertIn("app.c", second.stdout)
+            self.assertNotIn(poison_prefix, read_text(coro),
+                             "successful retry must replace the poison .coro")
+            self.assertNotIn("#error", read_text(coro))
+            self.assertNotIn(poison_prefix, read_text(header),
+                             "successful retry must replace the poison .coro.h")
+            self.assertTrue(read_text(coro).startswith('#include "app.c.coro.h"'))
+            self.assertRegex(read_text(header), r"^#ifndef CTX_CO_")
+
+    def test_coro_build_bad_source_poisons_retries_and_recovers_after_fix(self) -> None:
+        """A still-bad source re-poisons; fixing it (even with older mtime) recovers."""
+        good_source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    _await tick();\n"
+            "}\n"
+        )
+        bad_source = (
+            "_async void task(void)\n"
+            "{\n"
+            "    if (_await tick()) {\n"
+            "        return;\n"
+            "    }\n"
+            "}\n"
+        )
+        poison_prefix = "/* CTX_CO_TRANSLATION_FAILED"
+        with temp_workspace(prefix="co_trans_coro_build_bad_") as workspace:
+            source = write_source(workspace, "bad_app.c", bad_source)
+            list_path = write_source(workspace, "list.txt", "bad_app.c\n")
+            coro, header = expected_outputs(source)
+
+            first = self._coro_build_run(workspace, list_path)
+            self.assertEqual(
+                first.returncode, 1,
+                f"bad source must make coro_build fail:\n{first.stdout}\n{first.stderr}",
+            )
+            for path in (coro, header):
+                self.assertTrue(path.is_file(), f"failed build must leave poison output {path.name}")
+                text = read_text(path)
+                self.assertTrue(text.startswith(poison_prefix),
+                                f"{path.name} must be poisoned:\n{text[:300]}")
+                self.assertIn("#error", text)
+                self.assertIn("E3005", text)
+            self.assertIn("1 failed", first.stdout, first.stdout)
+
+            # Retry with the source still bad and with poison outputs newer than
+            # source/translator: the marker alone must force a retry.
+            later_ns = time.time_ns() + 60_000_000_000
+            os.utime(coro, ns=(later_ns, later_ns))
+            os.utime(header, ns=(later_ns, later_ns))
+            old_source_ns = time.time_ns() - 3600_000_000_000
+            os.utime(source, ns=(old_source_ns, old_source_ns))
+            second = self._coro_build_run(workspace, list_path)
+            self.assertEqual(
+                second.returncode, 1,
+                f"still-bad source must keep failing:\n{second.stdout}\n{second.stderr}",
+            )
+            self.assertIn("[gen ]", second.stdout,
+                          f"poisoned outputs must be retried even when source is older:\n{second.stdout}")
+            self.assertNotIn("[skip]", second.stdout)
+            self.assertTrue(read_text(coro).startswith(poison_prefix))
+            self.assertIn("#error", read_text(header))
+
+            # Fix the source. Keep it older than the poisoned outputs so only
+            # the poison-marker detection can trigger recovery.
+            write_source(workspace, "bad_app.c", good_source)
+            os.utime(source, ns=(old_source_ns, old_source_ns))
+            third = self._coro_build_run(workspace, list_path)
+            self.assertEqual(
+                third.returncode, 0,
+                f"fixed source must recover:\n{third.stdout}\n{third.stderr}",
+            )
+            self.assertIn("[gen ]", third.stdout)
+            self.assertNotIn("[skip]", third.stdout)
+            self.assertNotIn(poison_prefix, read_text(coro))
+            self.assertNotIn(poison_prefix, read_text(header))
+            self.assertNotIn("#error", read_text(coro))
+            self.assertTrue(read_text(coro).startswith('#include "bad_app.c.coro.h"'))
+            self.assertRegex(read_text(header), r"^#ifndef CTX_CO_")
+
     def test_events_example_compiles_with_real_ltx_headers(self) -> None:
         example = next(item for item in EXAMPLES if item.name == "events")
         self._compile_only(example)
 
     def test_mutex_example_compiles_with_real_ltx_headers(self) -> None:
         example = next(item for item in EXAMPLES if item.name == "mutex")
+        self._compile_only(example)
+
+    def test_clean_example_compiles_with_real_ltx_headers(self) -> None:
+        example = next(item for item in EXAMPLES if item.name == "clean")
         self._compile_only(example)
 
     # -- compile-only helper ------------------------------------------------
@@ -585,7 +901,7 @@ class ExampleTranslationTests(unittest.TestCase):
                 "no C compiler found (set CC or install gcc/clang/cc); "
                 f"skipping compile-only check of {example.name}"
             )
-        if example.compile_kind not in ("events", "mutex"):
+        if example.compile_kind not in ("events", "mutex", "clean"):
             self.skipTest(f"{example.name} has no compile-only configuration")
 
         with temp_workspace(prefix=f"co_trans_example_compile_{example.name}_") as workspace:

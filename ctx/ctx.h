@@ -96,6 +96,13 @@ void ctx_coro_pause(struct coro_stu *co);
 // 恢复 某协程任务链 的执行
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks);
 // 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
+// 注意：
+//   - 当前仅在 ltx_cfg_CORE_NUM == 1 下实现；多核版本仍需并发安全设计
+//   - co 必须是已启动/初始化过的对象；不能销毁当前正在执行的任务或其父链
+//   - 建议传入任务链根句柄；传入活动子句柄会连同父链一起被销毁；销毁后句柄失效
+//   - 链上所有任务都应使用支持 _scope/_clean 的翻译器生成；旧翻译产物不会响应取消
+//   - 不要在正在派发的话题回调中销毁同一话题的其他订阅者（ltx 派发迭代不支持）
+//   - 静态对象不会被内存池释放，只会执行清理并解除任务登记
 void ctx_coro_destroy(struct coro_stu *co);
 
 // 预设的 delay 函数实现

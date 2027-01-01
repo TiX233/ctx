@@ -10,11 +10,18 @@ Covered contract (``docs/翻译脚本安全与验证.md`` and the CLI contract):
 * ``-L`` list mode: BOM/CRLF comments, quoted paths (including spaces and ``#``),
   relative-to-list resolution, duplicate removal preserving order, all-or-nothing
   batches, diagnostics aggregation;
+* translation failures poison ``.coro``/``.coro.h`` with a
+  ``/* CTX_CO_TRANSLATION_FAILED`` marker, ``#error`` and the full diagnostics
+  (single-file and batch), while ``--check`` stays read-only;
+* read/decode/missing-source/output-conflict/I-O failures never poison or
+  delete existing outputs;
+* batch ``-L`` translation failures commit successful outputs, clean no-async
+  stale outputs, poison each failed file, aggregate diagnostics and exit 1;
 * stale output cleanup for files without ``_async`` (and no deletion for
   ``--check``);
 * output path conflicts (``foo.c``/``foo.h``, self-overwriting inputs), illegal
-  basenames, by a check that failed runs leave no half-written outputs or
-  temporary files behind;
+  basenames; failed runs leave no temporary files behind and either poison the
+  two outputs (translation failure) or leave them untouched (read/conflict/I-O);
 * atomic two-output writes: if one target cannot be replaced, neither output is
   changed and no temporary files remain;
 * read/decode/write errors -> E1001, diagnostics on stderr with
@@ -73,6 +80,9 @@ BAD_AWAIT_SOURCE = (
     "}\n"
 )
 
+# The stable prefix of the poisoned-output marker (see POISON_MARKER in co_trans.py).
+POISON_PREFIX = "/* CTX_CO_TRANSLATION_FAILED"
+
 
 def no_async_source(return_value: int = 1) -> str:
     return f"int plain(void)\n{{\n    return {return_value};\n}}\n"
@@ -124,7 +134,10 @@ class CliTestCase(unittest.TestCase):
         )
         self.assertNotIn("Traceback (most recent call last)", proc.stderr)
 
-    def assert_cli_fail(self, proc, *, code: str | None = None, rc: int = 1):
+    def assert_cli_fail(
+        self, proc, *, code: str | None = None, rc: int = 1,
+        allow_generated: bool = False,
+    ):
         self.assertEqual(
             proc.returncode,
             rc,
@@ -133,7 +146,11 @@ class CliTestCase(unittest.TestCase):
         self.assertNotIn("Traceback (most recent call last)", proc.stderr, "CLI must report diagnostics, not crash")
         if rc == 1:
             self.assertTrue(proc.stderr.strip(), "translation/usage errors must be reported on stderr")
-            self.assertNotIn("Generated:", proc.stdout, "failed runs must not report generated outputs")
+            if not allow_generated:
+                self.assertNotIn(
+                    "Generated:", proc.stdout,
+                    "failed runs must not report generated outputs unless a batch committed successes",
+                )
         if code is not None:
             self.assertIn(code, proc.stderr, f"expected diagnostic code {code} in stderr")
 
@@ -141,6 +158,51 @@ class CliTestCase(unittest.TestCase):
         coro, header = expected_outputs(source_path)
         self.assertFalse(coro.exists(), f"unexpected output: {coro}")
         self.assertFalse(header.exists(), f"unexpected output: {header}")
+
+    def assert_poisoned(self, source_path: Path, *, code: str | None = None,
+                        extra=(), stale_texts=()):
+        """Both outputs must be poison files carrying the marker, #error and diagnostics."""
+        coro, header = expected_outputs(source_path)
+        for path in (coro, header):
+            self.assertTrue(
+                path.is_file(),
+                f"translation failure must write a poison output: {path}",
+            )
+            text = read_text(path)
+            self.assertTrue(
+                text.startswith(POISON_PREFIX),
+                f"{path.name} must start with the poison marker {POISON_PREFIX!r}; got:\n{text[:400]}",
+            )
+            self.assertIn(
+                "#error", text,
+                f"{path.name} poison output must contain at least one #error:\n{text[:800]}",
+            )
+            error_lines = [line for line in text.splitlines() if line.lstrip().startswith("#error")]
+            self.assertTrue(error_lines, f"{path.name} has no #error line")
+            self.assertRegex(
+                text,
+                r"previous output has been replaced|old generated output|replaced|替换",
+                f"{path.name} must explain that the old output was replaced",
+            )
+            if code is not None:
+                self.assertIn(code, text, f"{path.name} poison output must mention {code}")
+                self.assertTrue(
+                    any(code in line for line in error_lines),
+                    f"{path.name} #error line must carry the primary diagnostic code {code}:\n"
+                    + "\n".join(error_lines),
+                )
+            for needle in extra:
+                self.assertIn(needle, text, f"{path.name} poison output must mention {needle!r}")
+            for stale in stale_texts:
+                self.assertNotIn(stale, text, f"{path.name} still contains old output text {stale!r}")
+
+    def assert_no_temp_files(self):
+        leftovers = [
+            p.relative_to(self.workspace)
+            for p in self.workspace.rglob("*")
+            if p.is_file() and (p.name.endswith(".tmp") or ".tmp." in p.name or p.name.startswith("."))
+        ]
+        self.assertEqual(leftovers, [], f"temporary files left behind: {leftovers}")
 
 
 class CliSingleFileTests(CliTestCase):
@@ -353,7 +415,8 @@ class CliSingleFileTests(CliTestCase):
         proc = self.cli("bad_quiet.c", "--quiet")
         self.assert_cli_fail(proc, code="E3005")
         self.assertEqual(proc.stdout.strip(), "", "--quiet must not print anything to stdout on failure")
-        self.assert_no_outputs(bad_path)
+        self.assert_poisoned(bad_path, code="E3005")
+        self.assert_no_temp_files()
 
     def test_explain_with_check_prints_plan_without_writing(self):
         source_path = self.write("plan.c", PLAN_SOURCE)
@@ -431,17 +494,40 @@ class CliSingleFileTests(CliTestCase):
         self.assertEqual(snapshot_tree(self.workspace), before)
         self.assertEqual(self.list_workspace(), ["clean.c"])
 
-    def test_failure_does_not_write_and_preserves_existing_outputs(self):
+    def test_failure_overwrites_existing_outputs_with_poison(self):
         bad_path = self.write("bad.c", BAD_AWAIT_SOURCE)
+        original = bad_path.read_bytes()
         coro, header = expected_outputs(bad_path)
         coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
         header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
-        before = snapshot_tree(self.workspace)
         proc = self.cli("bad.c")
         self.assert_cli_fail(proc, code="E3005")
-        self.assertEqual(snapshot_tree(self.workspace), before, "failed translation must not touch old outputs or temp files")
-        self.assertEqual(coro.read_text(encoding="utf-8"), "OLD CORO\n")
-        self.assertEqual(header.read_text(encoding="utf-8"), "OLD HEADER\n")
+        self.assertEqual(proc.stdout, "", "a single-file translation failure must not print to stdout")
+        self.assert_poisoned(
+            bad_path, code="E3005",
+            extra=("bad.c:3:9",),
+            stale_texts=("OLD CORO", "OLD HEADER"),
+        )
+        self.assertEqual(bad_path.read_bytes(), original, "source file must never be modified")
+        self.assert_no_temp_files()
+        self.assertNotIn("Generated:", proc.stdout)
+
+    def test_failure_creates_poison_outputs_when_none_or_empty_exist(self):
+        for name, initial in (("bad_new.c", None), ("bad_empty.c", "")):
+            with self.subTest(case=name):
+                bad_path = self.write(name, BAD_AWAIT_SOURCE)
+                coro, header = expected_outputs(bad_path)
+                if initial is not None:
+                    coro.write_text(initial, encoding="utf-8", newline="")
+                    header.write_text(initial, encoding="utf-8", newline="")
+                proc = self.cli(name)
+                self.assert_cli_fail(proc, code="E3005")
+                self.assertEqual(proc.stdout, "")
+                self.assert_poisoned(
+                    bad_path, code="E3005",
+                    extra=(name,), stale_texts=("OLD CORO", "OLD HEADER"),
+                )
+                self.assert_no_temp_files()
 
     def test_failure_diagnostics_include_position_code_and_source_excerpt(self):
         bad_path = self.write("diag.c", BAD_AWAIT_SOURCE)
@@ -450,14 +536,29 @@ class CliSingleFileTests(CliTestCase):
         stderr = proc.stderr
         self.assertIn("diag.c:3:9", stderr, f"diagnostic must contain file:line:column token start:\n{stderr}")
         self.assertIn("if (_await tick())", stderr, "diagnostic must include a source line excerpt")
-        self.assert_no_outputs(bad_path)
+        self.assert_poisoned(
+            bad_path, code="E3005",
+            extra=("diag.c:3:9",),
+        )
 
-        # --check reports the same error without writing/deleting anything.
+        # --check reports the same error without writing/deleting/poisoning anything
+        # (the poison outputs already written by the default run stay byte-identical).
         before = snapshot_tree(self.workspace)
         proc = self.cli("diag.c", "--check")
         self.assert_cli_fail(proc, code="E3005")
         self.assertIn("diag.c:3:9", proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "", "--check failure must not print Generated/summary")
         self.assertEqual(snapshot_tree(self.workspace), before)
+
+        # A fresh --check failure creates no outputs at all.
+        check_bad = self.write("check_bad.c", BAD_AWAIT_SOURCE)
+        before = snapshot_tree(self.workspace)
+        proc = self.cli("check_bad.c", "--check")
+        self.assert_cli_fail(proc, code="E3005")
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertEqual(snapshot_tree(self.workspace), before, "--check failure must be read-only")
+        self.assert_no_outputs(check_bad)
+        self.assert_no_temp_files()
 
     def test_read_error_missing_input_reports_e1001(self):
         proc = self.cli("missing.c")
@@ -475,6 +576,38 @@ class CliSingleFileTests(CliTestCase):
         self.assert_cli_fail(proc, code="E1001")
         self.assertEqual(snapshot_tree(self.workspace), before, "decoding failure must not write outputs or temp files")
         self.assert_no_outputs(source_path)
+        self.assert_no_temp_files()
+
+    def test_read_and_decode_errors_preserve_existing_outputs_without_poison(self):
+        # A missing source must not overwrite/delete pre-existing outputs or poison them.
+        missing = self.workspace / "missing_existing.c"
+        m_coro, m_header = expected_outputs(missing)
+        m_coro.write_text("OLD MISSING CORO\n", encoding="utf-8", newline="")
+        m_header.write_text("OLD MISSING HEADER\n", encoding="utf-8", newline="")
+        proc = self.cli("missing_existing.c")
+        self.assert_cli_fail(proc, code="E1001")
+        self.assertEqual(m_coro.read_text(encoding="utf-8"), "OLD MISSING CORO\n")
+        self.assertEqual(m_header.read_text(encoding="utf-8"), "OLD MISSING HEADER\n")
+        self.assertNotIn(POISON_PREFIX, m_coro.read_text(encoding="utf-8"))
+        self.assertNotIn(POISON_PREFIX, m_header.read_text(encoding="utf-8"))
+
+        # An unreadable/invalid-UTF-8 source with pre-existing outputs likewise
+        # must not poison or replace them.
+        binary = self.write_bytes(
+            "binary_existing.c",
+            b"_async void task(void)\n{\n    /* \xff\xfe invalid utf-8 */\n}\n",
+        )
+        b_coro, b_header = expected_outputs(binary)
+        b_coro.write_text("OLD BINARY CORO\n", encoding="utf-8", newline="")
+        b_header.write_text("OLD BINARY HEADER\n", encoding="utf-8", newline="")
+        before = snapshot_tree(self.workspace)
+        proc = self.cli("binary_existing.c")
+        self.assert_cli_fail(proc, code="E1001")
+        self.assertEqual(snapshot_tree(self.workspace), before,
+                         "decode failure must not poison or touch existing outputs")
+        self.assertNotIn(POISON_PREFIX, b_coro.read_text(encoding="utf-8"))
+        self.assertNotIn(POISON_PREFIX, b_header.read_text(encoding="utf-8"))
+        self.assert_no_temp_files()
 
     def test_output_target_conflict_with_a_directory_is_atomic(self):
         # First sub-case: the .coro target is a directory, a previous header exists.
@@ -639,7 +772,7 @@ class CliBatchTests(CliTestCase):
         self.assertEqual(self.list_workspace(), ["files.txt", "src"])
         self.assertEqual(sorted(p.name for p in (self.workspace / "src").iterdir()), ["good.c", "good.c.coro", "good.c.coro.h", "plain.c"])
 
-    def test_batch_all_or_nothing_on_failure_and_diagnostics_aggregation(self):
+    def test_batch_translation_failures_commit_successes_and_poison_failures(self):
         good = self.write("src/good.c", SIMPLE_SOURCE)
         bad_await = self.write("src/bad_await.c", BAD_AWAIT_SOURCE)
         bad_typedef = self.write(
@@ -657,21 +790,131 @@ class CliBatchTests(CliTestCase):
             "files.txt",
             ["src/good.c", "src/plain.c", "src/bad_await.c", "src/bad_typedef.c"],
         )
-        before = snapshot_tree(self.workspace)
-        tree_before = list_tree(self.workspace)
+        originals = {path: path.read_bytes() for path in (good, plain, bad_await, bad_typedef)}
+        bad_await_coro, bad_await_header = expected_outputs(bad_await)
+        bad_typedef_coro, bad_typedef_header = expected_outputs(bad_typedef)
         proc = self.cli("-L", str(list_path))
-        self.assert_cli_fail(proc)
-        self.assertNotIn("Generated:", proc.stdout)
+        self.assert_cli_fail(proc, allow_generated=True)
+        # Successful entries are reported normally, in list order; failed entries
+        # are never reported as Generated.
+        generated = [self.basename(text) for text in self.generated_paths(proc)]
+        self.assertEqual(
+            sorted(generated),
+            sorted([good_coro.name, good_header.name]),
+            f"only the successful file may be reported as Generated:\n{proc.stdout}",
+        )
+        self.assertRegex(proc.stdout, r"No async functions:[^\n]*plain\.c")
+        self.assertLess(
+            proc.stdout.find("Generated:"), proc.stdout.find("No async functions:"),
+            "successful outputs must be reported in list order",
+        )
+        self.assertIn("Summary", proc.stdout, f"batch summary missing:\n{proc.stdout}")
+        self.assertRegex(proc.stdout, r"\b2 failed\b", f"summary must report 2 failures:\n{proc.stdout}")
+        self.assertRegex(proc.stdout, r"\b2 poisoned\b", f"summary must report 2 poisoned outputs:\n{proc.stdout}")
+        self.assertNotIn("0 failed", proc.stdout)
+
         # Aggregated diagnostics mention every failing file and its code.
         for token in ("bad_await.c", "bad_typedef.c", "E3005", "E3004"):
             self.assertIn(token, proc.stderr, f"batch stderr should aggregate diagnostics ({token} missing):\n{proc.stderr}")
-        self.assertEqual(snapshot_tree(self.workspace), before, "a failing batch must not write, overwrite or delete anything")
-        self.assertEqual(list_tree(self.workspace), tree_before, "a failing batch must not leave temporary files")
-        self.assertEqual(good_coro.read_text(encoding="utf-8"), "OLD CORO\n")
-        self.assertEqual(good_header.read_text(encoding="utf-8"), "OLD HEADER\n")
-        self.assertEqual(p_coro.read_text(encoding="utf-8"), "STALE CORO\n")
-        self.assertFalse(expected_outputs(bad_await)[0].exists())
-        self.assertFalse(expected_outputs(bad_typedef)[0].exists())
+
+        # Successful outputs are regenerated; no-async stale outputs are removed.
+        self.assertTrue(good_coro.is_file())
+        self.assertTrue(good_header.is_file())
+        self.assertEqual(
+            read_text(good_coro).splitlines()[0], '#include "good.c.coro.h"',
+            "successful batch entries must be committed normally",
+        )
+        self.assertNotIn("OLD CORO", read_text(good_coro))
+        self.assertNotIn("OLD HEADER", read_text(good_header))
+        self.assertNotIn(POISON_PREFIX, read_text(good_coro))
+        self.assertFalse(p_coro.exists(), "no-async stale .coro must be cleaned in a failing batch")
+        self.assertFalse(p_header.exists(), "no-async stale .coro.h must be cleaned in a failing batch")
+
+        # Each failed file gets its own poison pair instead of its old output.
+        self.assert_poisoned(bad_await, code="E3005", extra=("bad_await.c",))
+        self.assert_poisoned(bad_typedef, code="E3004", extra=("bad_typedef.c",))
+        self.assertFalse(bad_await_coro.read_text(encoding="utf-8").startswith("#include"))
+        self.assertFalse(bad_typedef_header.read_text(encoding="utf-8").startswith("#ifndef"))
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original, f"batch modified source {path.name}")
+        self.assert_no_temp_files()
+
+    def test_batch_quiet_failure_poisons_with_empty_stdout(self):
+        good = self.write("src/good.c", SIMPLE_SOURCE)
+        bad = self.write("src/bad.c", BAD_AWAIT_SOURCE)
+        list_path = self.make_list("files.txt", ["src/good.c", "src/bad.c"])
+        proc = self.cli("-L", str(list_path), "--quiet")
+        self.assert_cli_fail(proc, code="E3005", allow_generated=True)
+        self.assertEqual(proc.stdout.strip(), "", "--quiet batch failure must keep stdout empty")
+        good_coro, good_header = expected_outputs(good)
+        self.assertTrue(good_coro.is_file() and good_header.is_file(),
+                        "successful entries must still be committed with --quiet")
+        self.assert_poisoned(bad, code="E3005")
+        self.assert_no_temp_files()
+
+    def test_batch_success_plus_poison_commit_io_failure_rolls_back(self):
+        """If the combined success/poison transaction cannot commit, nothing is written."""
+        good = self.write("src/good.c", SIMPLE_SOURCE)
+        bad = self.write("src/bad.c", BAD_AWAIT_SOURCE)
+        good_coro, good_header = expected_outputs(good)
+        b_coro, b_header = expected_outputs(bad)
+        good_coro.write_text("OLD GOOD CORO\n", encoding="utf-8", newline="")
+        good_header.mkdir()  # target cannot be replaced by a file
+        b_coro.write_text("OLD BAD CORO\n", encoding="utf-8", newline="")
+        b_header.write_text("OLD BAD HEADER\n", encoding="utf-8", newline="")
+        list_path = self.make_list("files.txt", ["src/good.c", "src/bad.c"])
+        before = snapshot_tree(self.workspace)
+        tree_before = list_tree(self.workspace)
+        proc = self.cli("-L", str(list_path))
+        self.assert_cli_fail(proc, code="E1001")
+        self.assertNotIn("Generated:", proc.stdout,
+                         "a failed commit must not report successful outputs")
+        self.assertEqual(snapshot_tree(self.workspace), before,
+                         "failed combined commit must roll back every success/poison write")
+        self.assertEqual(list_tree(self.workspace), tree_before,
+                         "failed combined commit must not leave temporary files")
+        self.assertTrue(good_header.is_dir())
+        self.assertEqual(good_coro.read_text(encoding="utf-8"), "OLD GOOD CORO\n")
+        self.assertEqual(b_coro.read_text(encoding="utf-8"), "OLD BAD CORO\n")
+        self.assertEqual(b_header.read_text(encoding="utf-8"), "OLD BAD HEADER\n")
+        self.assertNotIn(POISON_PREFIX, b_coro.read_text(encoding="utf-8"))
+        self.assertNotIn(POISON_PREFIX, b_header.read_text(encoding="utf-8"))
+        self.assert_no_temp_files()
+
+    def test_failure_poison_write_io_error_reports_e1001_and_preserves_old_outputs(self):
+        """A translation failure whose poison write hits a directory target still exits 1 with E1001."""
+        cases = [
+            ("coro-target-dir", "bad_coro_dir.c", "coro"),
+            ("header-target-dir", "bad_header_dir.c", "header"),
+        ]
+        for name, filename, target_kind in cases:
+            with self.subTest(case=name):
+                bad = self.write(filename, BAD_AWAIT_SOURCE)
+                coro, header = expected_outputs(bad)
+                if target_kind == "coro":
+                    coro.mkdir()
+                    header.write_text("OLD HEADER\n", encoding="utf-8", newline="")
+                else:
+                    coro.write_text("OLD CORO\n", encoding="utf-8", newline="")
+                    header.mkdir()
+                before = snapshot_tree(self.workspace)
+                tree_before = list_tree(self.workspace)
+                proc = self.cli(filename)
+                self.assert_cli_fail(proc, code="E1001")
+                self.assertEqual(proc.stdout, "", "failed poison write must not print to stdout")
+                self.assertEqual(snapshot_tree(self.workspace), before,
+                                 "failed poison write must preserve/roll back old outputs")
+                self.assertEqual(list_tree(self.workspace), tree_before,
+                                 "failed poison write must not leave temporary files")
+                if target_kind == "coro":
+                    self.assertTrue(coro.is_dir())
+                    self.assertEqual(header.read_text(encoding="utf-8"), "OLD HEADER\n")
+                    self.assertNotIn(POISON_PREFIX, header.read_text(encoding="utf-8"))
+                else:
+                    self.assertEqual(coro.read_text(encoding="utf-8"), "OLD CORO\n")
+                    self.assertNotIn(POISON_PREFIX, coro.read_text(encoding="utf-8"))
+                    self.assertTrue(header.is_dir())
+                self.assert_no_temp_files()
 
     def test_batch_relative_entries_resolve_against_list_directory(self):
         src = self.write("deep/tree/target.c", SIMPLE_SOURCE)
@@ -741,9 +984,11 @@ class CliBatchTests(CliTestCase):
         before = snapshot_tree(self.workspace)
         proc = self.cli("-L", str(list_path), "--check")
         self.assert_cli_fail(proc, code="E3005")
+        self.assertEqual(proc.stdout.strip(), "", "--check batch failure must not print Generated/summary")
         self.assertEqual(snapshot_tree(self.workspace), before)
         self.assert_no_outputs(good)
         self.assert_no_outputs(bad)
+        self.assert_no_temp_files()
 
     def test_batch_output_conflict_between_foo_c_and_foo_h(self):
         foo_c = self.write("foo.c", SIMPLE_SOURCE)
@@ -790,14 +1035,21 @@ class CliBatchTests(CliTestCase):
 
     def test_list_referencing_missing_source_is_all_or_nothing(self):
         good = self.write("good.c", SIMPLE_SOURCE)
+        good_coro, good_header = expected_outputs(good)
+        good_coro.write_text("OLD GOOD CORO\n", encoding="utf-8", newline="")
+        good_header.write_text("OLD GOOD HEADER\n", encoding="utf-8", newline="")
         list_path = self.make_list("files.txt", ["good.c", "no_such_source.c"])
         before = snapshot_tree(self.workspace)
         proc = self.cli("-L", str(list_path))
         self.assert_cli_fail(proc, code="E1001")
         self.assertIn("no_such_source.c", proc.stderr)
-        self.assertEqual(snapshot_tree(self.workspace), before, "no output may be written when a list entry is missing")
-        self.assert_no_outputs(good)
+        self.assertEqual(snapshot_tree(self.workspace), before,
+                         "no output may be written, poisoned or deleted when a list entry is missing")
+        self.assertEqual(good_coro.read_text(encoding="utf-8"), "OLD GOOD CORO\n")
+        self.assertEqual(good_header.read_text(encoding="utf-8"), "OLD GOOD HEADER\n")
+        self.assertNotIn(POISON_PREFIX, good_coro.read_text(encoding="utf-8"))
         self.assertNotIn("Generated:", proc.stdout)
+        self.assert_no_temp_files()
 
     def test_empty_or_comment_only_list_is_a_noop(self):
         empty = self.make_list("empty.txt", [])

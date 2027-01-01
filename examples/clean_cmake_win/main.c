@@ -96,7 +96,7 @@ _async void task_destoryer(void){
     _await delay_ticks(500);
     printf("===kill task2===\n");
     ctx_coro_destroy(&task2_obj);
-    __yield();
+    _yield();
 
     // 启动任务 3
     task3_obj_ptr = _start_async(NULL, task_normal, 3); // task3 动态创建

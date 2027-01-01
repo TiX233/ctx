@@ -20,7 +20,19 @@ For each .c listed in coro_list.txt it checks:
     <file>.c  vs  <file>.c.coro  and  <file>.c.coro.h
 
 and only calls the translator when the .c file is newer, an output is missing,
-or co_trans.py itself is newer than the outputs.
+co_trans.py itself is newer than the outputs, or an output is **poisoned**.
+
+Translation failures are written by co_trans.py as poison outputs: both
+``.coro`` and ``.coro.h`` are atomically replaced with ``#error`` files whose
+first line starts with ``/* CTX_CO_TRANSLATION_FAILED`` (see
+``co_trans.POISON_MARKER``).  Detection requires that exact first-line prefix
+(after an optional UTF-8 BOM / leading whitespace); the marker appearing later
+in an otherwise healthy output (for example in a generated function name or a
+source comment) is not treated as poison.  ``check_needed`` always treats such
+outputs as outdated, regardless of timestamps, so the next run retries the
+source and a fixed source automatically replaces the poison.  A failed
+``process`` still counts as failed and makes this script exit non-zero; it is
+never ignored.
 
 Usage:
     python coro_build.py [--list PATH] [--translator PATH] [--line] [--force]
@@ -37,6 +49,11 @@ import os
 import sys
 import time
 from pathlib import Path
+
+
+POISON_MARKER = "CTX_CO_TRANSLATION_FAILED"
+_POISON_HEAD_BYTES = 1024
+_POISON_FIRST_LINE = ("/* " + POISON_MARKER).encode("ascii")
 
 
 def eprint(*args: object) -> None:
@@ -97,6 +114,14 @@ def check_needed(
     translator_mtime_ns: int,
     force: bool,
 ) -> tuple[bool, str]:
+    # Poisoned outputs must always be retried, even if timestamps look fresh
+    # (or --force would otherwise hide the poison reason).  Only a small head
+    # is read; the strict first-line prefix check avoids false positives when
+    # healthy output merely contains the marker text later on.
+    poisoned = [p for p in outputs if is_poisoned_output(p)]
+    if poisoned:
+        return True, "poison detected in " + ", ".join(p.name for p in poisoned)
+
     if force:
         return True, "forced"
 
@@ -118,6 +143,25 @@ def check_needed(
         return True, "translator newer"
 
     return False, "up to date"
+
+
+def is_poisoned_output(path: Path) -> bool:
+    """Return True only if *path* opens with the co_trans poison first line.
+
+    An optional UTF-8 BOM and leading whitespace are skipped; the next bytes must
+    start with ``/* CTX_CO_TRANSLATION_FAILED``.  Marker text elsewhere in a
+    healthy output is deliberately ignored, so such files stay "up to date".
+    """
+
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(_POISON_HEAD_BYTES)
+    except OSError:
+        return False
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    head = head.lstrip(b" \t\r\n\f\v")
+    return head.startswith(_POISON_FIRST_LINE)
 
 
 def main() -> int:

@@ -17,11 +17,18 @@
  *       step 1: await wait_topic @ line 12 receiver=(无接收者)
  *       step 2: await wait_topic @ line 15 receiver=flag_wait_topic_timeout
  *       step 3: await led_blink @ line 21 receiver=(无接收者)
+ * 
+ * 清理点: 
+ *       (无)
  */
 
 uint8_t _cocb_btn_check(struct coro_stu *co) {
     struct _coval_btn_check *_ctxgen_priv = (struct _coval_btn_check *)co->prv_data;
     (void)_ctxgen_priv;
+
+    if(co->ctx_clean_num & 0x8000){
+        return 0;
+    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_btn_check_1;
@@ -40,6 +47,7 @@ _ctxgen_label_btn_check_1: ;
         #ifdef __ctx_customize_retval_wait_topic
         (void)__ctx_customize_retval_wait_topic(co);
         #endif
+        if(co->son != NULL) co->son->father = NULL;
         #ifndef __ctx_customize_no_free_wait_topic
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -59,6 +67,7 @@ _ctxgen_label_btn_check_2: ;
             #else
             flag_wait_topic_timeout = __ctx_customize_retval_wait_topic(co);
             #endif
+            if(co->son != NULL) co->son->father = NULL;
             #ifndef __ctx_customize_no_free_wait_topic
             // free 子协程对象
             ctx_mem_data_free(co->son->prv_data);
@@ -78,6 +87,7 @@ _ctxgen_label_btn_check_3: ;
         #ifdef __ctx_customize_retval_led_blink
         (void)__ctx_customize_retval_led_blink(co);
         #endif
+        if(co->son != NULL) co->son->father = NULL;
         #ifndef __ctx_customize_no_free_led_blink
         // free 子协程对象
         ctx_mem_data_free(co->son->prv_data);
@@ -86,6 +96,7 @@ _ctxgen_label_btn_check_3: ;
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
     }
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -131,6 +142,7 @@ struct coro_stu* _co_btn_check(struct coro_stu *father, struct coro_stu *co) {
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;

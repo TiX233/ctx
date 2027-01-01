@@ -2,63 +2,105 @@
 
 /**
  * 识别到 _async 关键字
- * 函数名称: task_wait_events
+ * 函数名称: data_send
  * 返回类型: void
- * 起始行号: 19
- * 终止行号: 35
+ * 起始行号: 14
+ * 终止行号: 34
  * 
  * 参数: 
- *       int task_id
- *       uint32_t events_wait_for
- *       TickType_t time_out
- *       ctx_events_type_e and_or
+ *       uint8_t data
+ *       TickType_t timeout
  * 
  * 需要提升的局部变量: 
  *       (无)
  * 
  * 挂起点: 
- *       step 1: await ctx_wait_events @ line 22 receiver=events_get
+ *       step 1: await ctx_mutex_take @ line 16 receiver=flag_is_timeout
+ *       step 2: await wait_topic @ line 22 receiver=(无接收者)
+ *       step 3: _yield() @ line 31
+ * 
+ * 清理点: 
+ *       id=1 path=1 label=_ctxgen_clean_data_send_1 parent=0 line=19 column=9 has_suspend=true forced_promoted=(none)
  */
 
-uint8_t _cocb_task_wait_events(struct coro_stu *co) {
-    struct _coval_task_wait_events *_ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
+uint8_t _cocb_data_send(struct coro_stu *co) {
+    struct _coval_data_send *_ctxgen_priv = (struct _coval_data_send *)co->prv_data;
 
-    switch(co->step){
-        case 1: goto _ctxgen_label_task_wait_events_1;
+    if(co->ctx_clean_num & 0x8000){
+        switch(co->ctx_clean_num & 0x7FFF){
+            case 1: goto _ctxgen_clean_data_send_1;
+            default: return 0;
+        }
     }
 
-    printf("Task %d start, wait for 0x%08X(%s) in %d ticks.\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for, _ctxgen_priv->and_or?"AND":"OR", _ctxgen_priv->time_out);
+    switch(co->step){
+        case 1: goto _ctxgen_label_data_send_1;
+        case 2: goto _ctxgen_label_data_send_2;
+        case 3: goto _ctxgen_label_data_send_3;
+    }
+
     /* BEGIN: 检测到 _await 关键字，替换 */
     co->step = 1;
-    _co_ctx_wait_events(co, NULL, &events_test, _ctxgen_priv->time_out, _ctxgen_priv->events_wait_for, _ctxgen_priv->and_or);
+    _co_ctx_mutex_take(co, NULL, &mutex_bus, 1000);
     return 0; // 出让
-_ctxgen_label_task_wait_events_1: ;
-    #ifndef __ctx_customize_retval_ctx_wait_events
-    uint32_t events_get = ((struct _coval_ctx_wait_events *)(co->son->prv_data))->_coretval_;
+_ctxgen_label_data_send_1: ;
+    #ifndef __ctx_customize_retval_ctx_mutex_take
+    uint8_t flag_is_timeout = ((struct _coval_ctx_mutex_take *)(co->son->prv_data))->_coretval_;
     #else
-    uint32_t events_get = __ctx_customize_retval_ctx_wait_events(co);
+    uint8_t flag_is_timeout = __ctx_customize_retval_ctx_mutex_take(co);
     #endif
-    #ifndef __ctx_customize_no_free_ctx_wait_events
+    if(co->son != NULL) co->son->father = NULL;
+    #ifndef __ctx_customize_no_free_ctx_mutex_take
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
     ctx_mem_free(co->son);
     #endif
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
-    if (ctx_Events_is_timeout(events_get)) {
-        // 超时
-        if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
-            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
-        } else {
-            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
+    if (!flag_is_timeout) {
+        _scope {
+            co->ctx_clean_num = 1;
+            printf("start dma send...\n");
+            // 假装这里是 dma 发送并等待发送完成事件
+            /* BEGIN: 检测到 _await 关键字，替换 */
+            co->step = 2;
+            _co_wait_topic(co, NULL, &topic_data_send_ok, _ctxgen_priv->timeout);
+            return 0; // 出让
+_ctxgen_label_data_send_2: ;
+            #ifdef __ctx_customize_retval_wait_topic
+            (void)__ctx_customize_retval_wait_topic(co);
+            #endif
+            if(co->son != NULL) co->son->father = NULL;
+            #ifndef __ctx_customize_no_free_wait_topic
+            // free 子协程对象
+            ctx_mem_data_free(co->son->prv_data);
+            ctx_mem_free(co->son);
+            #endif
+            co->son = NULL;
+            /* END: 检测到 _await 关键字，替换 */
+        } _clean {
+            _ctxgen_clean_data_send_1: ;
+            // 发送完成，关闭总线，释放互斥锁
+            // send_stop();
+            printf("data send over\n");
+            ctx_mutex_give(&mutex_bus);
+            // clean 中不能使用异步操作，所以这里不用 _await 调用 give
+            if(co->ctx_clean_num & 0x8000){
+                co->ctx_clean_num = 0x8000;
+                return 0;
+            }else co->ctx_clean_num = 0;
         }
-    } else {
-        if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
-            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
-        } else {
-            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
-        }
+        // 因为前面释放锁没有使用 _await 出让
+        // 所以这里用 yield 短暂出让，让调度器能尽快处理其它等待锁的任务，效果和使用 _await 调用一致
+        /* BEGIN: 检测到 _yield 关键字，替换 */
+        co->step = 3;
+        ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒
+        return 0; // 出让
+_ctxgen_label_data_send_3: ;
+        /* END: 检测到 _yield 关键字，替换 */
     }
+    // 也可以不调用，只是能让其他等待锁的任务尽快执行而已
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -71,8 +113,8 @@ _ctxgen_label_task_wait_events_1: ;
     }
 }
 
-struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *co, int task_id, uint32_t events_wait_for, TickType_t time_out, ctx_events_type_e and_or) {
-    struct _coval_task_wait_events *_ctxgen_priv;
+struct coro_stu* _co_data_send(struct coro_stu *father, struct coro_stu *co, uint8_t data, TickType_t timeout) {
+    struct _coval_data_send *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
@@ -82,7 +124,7 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
             // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
-        co->prv_data = (struct _coval_task_wait_events *)ctx_mem_data_alloc(sizeof(struct _coval_task_wait_events));
+        co->prv_data = (struct _coval_data_send *)ctx_mem_data_alloc(sizeof(struct _coval_data_send));
         if(co->prv_data == NULL){
             // free 对象
             ctx_mem_free(co);
@@ -90,22 +132,21 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
             return NULL;
         }
     }
-    _ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
+    _ctxgen_priv = (struct _coval_data_send *)co->prv_data;
 
     // 初始化协程对象
     co->father = father;
     // 配置状态机回调
-    ctx_coro_init(co, _cocb_task_wait_events);
+    ctx_coro_init(co, _cocb_data_send);
 
     /* BEGIN: 根据实际情况生成不同的初始化参数变量内容 */
-    _ctxgen_priv->task_id = task_id;
-    _ctxgen_priv->events_wait_for = events_wait_for;
-    _ctxgen_priv->time_out = time_out;
-    _ctxgen_priv->and_or = and_or;
+    _ctxgen_priv->data = data;
+    _ctxgen_priv->timeout = timeout;
     /* END: 根据实际情况生成不同的初始化参数和局部变量内容 */
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;
@@ -114,7 +155,7 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
         #if (ltx_cfg_CORE_NUM == 1)
         father->son = co;
         // 如果是 _async 函数使用 _await/_await_static 调用，那么就地运行到出让点，不必等调度器调度，减少调度切换次数
-        _cocb_task_wait_events(co);
+        _cocb_data_send(co);
         #else
         _LTX_CRITICAL_INTO();
         father->son = co;
@@ -126,7 +167,7 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
         }
         _LTX_CRITICAL_OUTO();
 
-        _cocb_task_wait_events(co);
+        _cocb_data_send(co);
         #endif
     }else {
         // 如果是非 _async 函数调用 _start_async 创建异步任务，那么不立即执行内容，而是等调度器调度，利于业务启停控制
@@ -138,67 +179,136 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
 
 /**
  * 识别到 _async 关键字
- * 函数名称: task_events_publisher
+ * 函数名称: task_normal
  * 返回类型: void
- * 起始行号: 38
- * 终止行号: 48
+ * 起始行号: 37
+ * 终止行号: 75
  * 
  * 参数: 
- *       (无)
+ *       int task_id
  * 
  * 需要提升的局部变量: 
  *       (无)
  * 
  * 挂起点: 
- *       step 1: await delay_ticks @ line 40 receiver=(无接收者)
- *       step 2: await delay_ticks @ line 45 receiver=(无接收者)
+ *       step 1: await delay_ticks @ line 47 receiver=(无接收者)
+ *       step 2: await delay_ticks @ line 59 receiver=(无接收者)
+ *       step 3: await data_send @ line 64 receiver=(无接收者)
+ * 
+ * 清理点: 
+ *       id=1 path=1 label=_ctxgen_clean_task_normal_1 parent=0 line=44 column=5 has_suspend=true forced_promoted=(none)
+ *       id=2 path=2 label=_ctxgen_clean_task_normal_2 parent=0 line=56 column=5 has_suspend=true forced_promoted=(none)
+ *       id=3 path=2_1 label=_ctxgen_clean_task_normal_2_1 parent=2 line=62 column=9 has_suspend=true forced_promoted=(none)
  */
 
-uint8_t _cocb_task_events_publisher(struct coro_stu *co) {
-    struct _coval_task_events_publisher *_ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
-    (void)_ctxgen_priv;
+uint8_t _cocb_task_normal(struct coro_stu *co) {
+    struct _coval_task_normal *_ctxgen_priv = (struct _coval_task_normal *)co->prv_data;
 
-    switch(co->step){
-        case 1: goto _ctxgen_label_task_events_publisher_1;
-        case 2: goto _ctxgen_label_task_events_publisher_2;
+    if(co->ctx_clean_num & 0x8000){
+        switch(co->ctx_clean_num & 0x7FFF){
+            case 1: goto _ctxgen_clean_task_normal_1;
+            case 2: goto _ctxgen_clean_task_normal_2;
+            case 3: goto _ctxgen_clean_task_normal_2_1;
+            default: return 0;
+        }
     }
 
-    // 两秒后发布 0b0001
-    /* BEGIN: 检测到 _await 关键字，替换 */
-    co->step = 1;
-    _co_delay_ticks(co, NULL, 2000);
-    return 0; // 出让
-_ctxgen_label_task_events_publisher_1: ;
-    #ifdef __ctx_customize_retval_delay_ticks
-    (void)__ctx_customize_retval_delay_ticks(co);
-    #endif
-    #ifndef __ctx_customize_no_free_delay_ticks
-    // free 子协程对象
-    ctx_mem_data_free(co->son->prv_data);
-    ctx_mem_free(co->son);
-    #endif
-    co->son = NULL;
-    /* END: 检测到 _await 关键字，替换 */
-    printf("    publish 0b0001\n");
-    ctx_Events_publish(&events_test, 0x0001);
-    // 再过两秒发布 0b0110
-    /* BEGIN: 检测到 _await 关键字，替换 */
-    co->step = 2;
-    _co_delay_ticks(co, NULL, 2000);
-    return 0; // 出让
-_ctxgen_label_task_events_publisher_2: ;
-    #ifdef __ctx_customize_retval_delay_ticks
-    (void)__ctx_customize_retval_delay_ticks(co);
-    #endif
-    #ifndef __ctx_customize_no_free_delay_ticks
-    // free 子协程对象
-    ctx_mem_data_free(co->son->prv_data);
-    ctx_mem_free(co->son);
-    #endif
-    co->son = NULL;
-    /* END: 检测到 _await 关键字，替换 */
-    printf("    publish 0b0110\n");
-    ctx_Events_publish(&events_test, 0x0006);
+    switch(co->step){
+        case 1: goto _ctxgen_label_task_normal_1;
+        case 2: goto _ctxgen_label_task_normal_2;
+        case 3: goto _ctxgen_label_task_normal_3;
+    }
+
+    printf("Task %d start\n", _ctxgen_priv->task_id);
+    // 1、申请资源
+    printf("Task %d create res a\n", _ctxgen_priv->task_id);
+    _scope {
+        co->ctx_clean_num = 1;
+        // 2、使用资源
+        printf("Task %d use res a\n", _ctxgen_priv->task_id);
+        /* BEGIN: 检测到 _await 关键字，替换 */
+        co->step = 1;
+        _co_delay_ticks(co, NULL, 1000);
+        return 0; // 出让
+_ctxgen_label_task_normal_1: ;
+        #ifdef __ctx_customize_retval_delay_ticks
+        (void)__ctx_customize_retval_delay_ticks(co);
+        #endif
+        if(co->son != NULL) co->son->father = NULL;
+        #ifndef __ctx_customize_no_free_delay_ticks
+        // free 子协程对象
+        ctx_mem_data_free(co->son->prv_data);
+        ctx_mem_free(co->son);
+        #endif
+        co->son = NULL;
+        /* END: 检测到 _await 关键字，替换 */
+    } _clean {
+        _ctxgen_clean_task_normal_1: ;
+        // 3、释放资源
+        printf("Task %d clean res a\n", _ctxgen_priv->task_id);
+        if(co->ctx_clean_num & 0x8000){
+            co->ctx_clean_num = 0x8000;
+            return 0;
+        }else co->ctx_clean_num = 0;
+    }
+    // 1、申请资源
+    printf("Task %d create res b\n", _ctxgen_priv->task_id);
+    _scope {
+        co->ctx_clean_num = 2;
+        // 2、使用资源
+        printf("Task %d use res b\n", _ctxgen_priv->task_id);
+        /* BEGIN: 检测到 _await 关键字，替换 */
+        co->step = 2;
+        _co_delay_ticks(co, NULL, 1000);
+        return 0; // 出让
+_ctxgen_label_task_normal_2: ;
+        #ifdef __ctx_customize_retval_delay_ticks
+        (void)__ctx_customize_retval_delay_ticks(co);
+        #endif
+        if(co->son != NULL) co->son->father = NULL;
+        #ifndef __ctx_customize_no_free_delay_ticks
+        // free 子协程对象
+        ctx_mem_data_free(co->son->prv_data);
+        ctx_mem_free(co->son);
+        #endif
+        co->son = NULL;
+        /* END: 检测到 _await 关键字，替换 */
+        printf("Task %d create res c\n", _ctxgen_priv->task_id);
+        _scope {
+            co->ctx_clean_num = 3;
+            printf("Task %d use res c\n", _ctxgen_priv->task_id);
+            /* BEGIN: 检测到 _await 关键字，替换 */
+            co->step = 3;
+            _co_data_send(co, NULL, 0xff, 1000);
+            return 0; // 出让
+_ctxgen_label_task_normal_3: ;
+            #ifdef __ctx_customize_retval_data_send
+            (void)__ctx_customize_retval_data_send(co);
+            #endif
+            if(co->son != NULL) co->son->father = NULL;
+            #ifndef __ctx_customize_no_free_data_send
+            // free 子协程对象
+            ctx_mem_data_free(co->son->prv_data);
+            ctx_mem_free(co->son);
+            #endif
+            co->son = NULL;
+            /* END: 检测到 _await 关键字，替换 */
+        } _clean {
+            _ctxgen_clean_task_normal_2_1: ;
+            printf("Task %d clean res c\n", _ctxgen_priv->task_id);
+            if(co->ctx_clean_num & 0x8000) goto _ctxgen_clean_task_normal_2; else co->ctx_clean_num = 2;
+        }
+    } _clean {
+        _ctxgen_clean_task_normal_2: ;
+        // 3、释放资源
+        printf("Task %d clean res b\n", _ctxgen_priv->task_id);
+        if(co->ctx_clean_num & 0x8000){
+            co->ctx_clean_num = 0x8000;
+            return 0;
+        }else co->ctx_clean_num = 0;
+    }
+    printf("Task %d over\n", _ctxgen_priv->task_id);
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -211,8 +321,8 @@ _ctxgen_label_task_events_publisher_2: ;
     }
 }
 
-struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_stu *co) {
-    struct _coval_task_events_publisher *_ctxgen_priv;
+struct coro_stu* _co_task_normal(struct coro_stu *father, struct coro_stu *co, int task_id) {
+    struct _coval_task_normal *_ctxgen_priv;
 
     // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
     if(co == NULL){
@@ -222,7 +332,7 @@ struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_
             // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
             return NULL;
         }
-        co->prv_data = (struct _coval_task_events_publisher *)ctx_mem_data_alloc(sizeof(struct _coval_task_events_publisher));
+        co->prv_data = (struct _coval_task_normal *)ctx_mem_data_alloc(sizeof(struct _coval_task_normal));
         if(co->prv_data == NULL){
             // free 对象
             ctx_mem_free(co);
@@ -230,20 +340,20 @@ struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_
             return NULL;
         }
     }
-    _ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
-    (void)_ctxgen_priv;
+    _ctxgen_priv = (struct _coval_task_normal *)co->prv_data;
 
     // 初始化协程对象
     co->father = father;
     // 配置状态机回调
-    ctx_coro_init(co, _cocb_task_events_publisher);
+    ctx_coro_init(co, _cocb_task_normal);
 
     /* BEGIN: 根据实际情况生成不同的初始化参数变量内容 */
-    /* 无参数需要初始化 */
+    _ctxgen_priv->task_id = task_id;
     /* END: 根据实际情况生成不同的初始化参数和局部变量内容 */
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;
@@ -252,7 +362,7 @@ struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_
         #if (ltx_cfg_CORE_NUM == 1)
         father->son = co;
         // 如果是 _async 函数使用 _await/_await_static 调用，那么就地运行到出让点，不必等调度器调度，减少调度切换次数
-        _cocb_task_events_publisher(co);
+        _cocb_task_normal(co);
         #else
         _LTX_CRITICAL_INTO();
         father->son = co;
@@ -264,7 +374,198 @@ struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_
         }
         _LTX_CRITICAL_OUTO();
 
-        _cocb_task_events_publisher(co);
+        _cocb_task_normal(co);
+        #endif
+    }else {
+        // 如果是非 _async 函数调用 _start_async 创建异步任务，那么不立即执行内容，而是等调度器调度，利于业务启停控制
+        ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒，也就是告诉调度器尽快唤醒
+    }
+
+    return co;
+}
+
+/**
+ * 识别到 _async 关键字
+ * 函数名称: task_destoryer
+ * 返回类型: void
+ * 起始行号: 85
+ * 终止行号: 112
+ * 
+ * 参数: 
+ *       (无)
+ * 
+ * 需要提升的局部变量: 
+ *       (无)
+ * 
+ * 挂起点: 
+ *       step 1: await delay_ticks @ line 92 receiver=(无接收者)
+ *       step 2: await delay_ticks @ line 96 receiver=(无接收者)
+ *       step 3: _yield() @ line 99
+ *       step 4: await delay_ticks @ line 104 receiver=(无接收者)
+ * 
+ * 清理点: 
+ *       (无)
+ */
+
+uint8_t _cocb_task_destoryer(struct coro_stu *co) {
+    struct _coval_task_destoryer *_ctxgen_priv = (struct _coval_task_destoryer *)co->prv_data;
+    (void)_ctxgen_priv;
+
+    if(co->ctx_clean_num & 0x8000){
+        return 0;
+    }
+
+    switch(co->step){
+        case 1: goto _ctxgen_label_task_destoryer_1;
+        case 2: goto _ctxgen_label_task_destoryer_2;
+        case 3: goto _ctxgen_label_task_destoryer_3;
+        case 4: goto _ctxgen_label_task_destoryer_4;
+    }
+
+    // 启动任务 1
+    task1_obj_ptr = _start_async(NULL, task_normal, 1);
+    // task1 动态创建
+    // 任务 1 不销毁，用于查看完整流程
+    // 4 秒后启动任务 2
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 1;
+    _co_delay_ticks(co, NULL, 4000);
+    return 0; // 出让
+_ctxgen_label_task_destoryer_1: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
+    if(co->son != NULL) co->son->father = NULL;
+    #ifndef __ctx_customize_no_free_delay_ticks
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    task1_obj_ptr = NULL;
+    _start_async(&task2_obj, task_normal, 2);
+    // task2 静态创建
+    // 在 task2 进入第一个 scope 的时候 kill，观察是否会额外执行后续无关 clean
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 2;
+    _co_delay_ticks(co, NULL, 500);
+    return 0; // 出让
+_ctxgen_label_task_destoryer_2: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
+    if(co->son != NULL) co->son->father = NULL;
+    #ifndef __ctx_customize_no_free_delay_ticks
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    printf("===kill task2===\n");
+    ctx_coro_destroy(&task2_obj);
+    /* BEGIN: 检测到 _yield 关键字，替换 */
+    co->step = 3;
+    ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒
+    return 0; // 出让
+_ctxgen_label_task_destoryer_3: ;
+    /* END: 检测到 _yield 关键字，替换 */
+    // 启动任务 3
+    task3_obj_ptr = _start_async(NULL, task_normal, 3);
+    // task3 动态创建
+    // 过 2.5 秒后销毁任务 3
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 4;
+    _co_delay_ticks(co, NULL, 2500);
+    return 0; // 出让
+_ctxgen_label_task_destoryer_4: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
+    if(co->son != NULL) co->son->father = NULL;
+    #ifndef __ctx_customize_no_free_delay_ticks
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    // 此时 task3 还持有互斥锁
+    printf("  peek mutex: %d\n", mutex_bus.flag_is_locked);
+    printf("===kill task3===\n");
+    ctx_coro_destroy(task3_obj_ptr);
+    task3_obj_ptr = NULL;
+    // 观察 clean 后 mutex 是否被释放
+    printf("  peek mutex: %d\n", mutex_bus.flag_is_locked);
+    co->ctx_clean_num = 0;
+    // co->step = 0; // 复位状态机
+    if(co->father == NULL){ // 没有父协程则自己 free 自己
+        ctx_mem_data_free(co->prv_data);
+        ctx_mem_free(co);
+        return 1;
+    }else {
+        // 唤醒父协程
+        ctx_coro_wake(co->father, 0); // 0 代表 0 tick 后唤醒
+        return 0;
+    }
+}
+
+struct coro_stu* _co_task_destoryer(struct coro_stu *father, struct coro_stu *co) {
+    struct _coval_task_destoryer *_ctxgen_priv;
+
+    // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
+    if(co == NULL){
+        // 动态分配
+        co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
+        if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+        co->prv_data = (struct _coval_task_destoryer *)ctx_mem_data_alloc(sizeof(struct _coval_task_destoryer));
+        if(co->prv_data == NULL){
+            // free 对象
+            ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+    }
+    _ctxgen_priv = (struct _coval_task_destoryer *)co->prv_data;
+    (void)_ctxgen_priv;
+
+    // 初始化协程对象
+    co->father = father;
+    // 配置状态机回调
+    ctx_coro_init(co, _cocb_task_destoryer);
+
+    /* BEGIN: 根据实际情况生成不同的初始化参数变量内容 */
+    /* 无参数需要初始化 */
+    /* END: 根据实际情况生成不同的初始化参数和局部变量内容 */
+
+    // 运行/启动该任务
+    co->step = 0;
+    co->ctx_clean_num = 0;
+    co->something = 0;
+    #if (ltx_cfg_CORE_NUM > 1)
+    co->flag_is_paused = 0;
+    #endif
+    if(father != NULL){
+        #if (ltx_cfg_CORE_NUM == 1)
+        father->son = co;
+        // 如果是 _async 函数使用 _await/_await_static 调用，那么就地运行到出让点，不必等调度器调度，减少调度切换次数
+        _cocb_task_destoryer(co);
+        #else
+        _LTX_CRITICAL_INTO();
+        father->son = co;
+        // 如果是被另一颗核心暂停，那么不启动子协程。
+        if(father->flag_is_paused){
+            father->flag_is_paused = 0;
+            _LTX_CRITICAL_OUTO();
+            return co;
+        }
+        _LTX_CRITICAL_OUTO();
+
+        _cocb_task_destoryer(co);
         #endif
     }else {
         // 如果是非 _async 函数调用 _start_async 创建异步任务，那么不立即执行内容，而是等调度器调度，利于业务启停控制

@@ -28,6 +28,25 @@ C99 函数翻译成基于 `ctx.h` / 模板 V2.2 的状态机代码。旧的 `cor
 * `--check`：只分析/生成/自检，不写任何文件，也不清理陈旧输出。
 * `--explain`：向 stdout 打印每个 async 函数的分析摘要（提升变量、挂起点等）。
 * `--quiet`：抑制 `Generated:` 等成功信息（显式 `--explain` 仍输出；错误仍到 stderr）。
+* **失败毒化（默认，非 --check）**：源文件读取/解码成功且输出冲突检查通过后，若翻译阶段
+  抛 TranslationError（E2xxx/E3xxx/E4xxx，含 clean E3013、内部错误 E4001），则把
+  `.coro` 与 `.coro.h` **原子替换为毒化输出**再让失败对调用方可见（CLI exit 1 /
+  translate_file 抛原始错误 / coro_build failed++）。毒化文件首行以
+  `/* CTX_CO_TRANSLATION_FAILED` 开头（公开常量 `POISON_MARKER`），含完整诊断注释与单行
+  `#error`（主诊断 code/位置/原因）；两文件各自独立毒化、互不 include，避免重复报错。
+  注释按 ≤1000 列折行（超长路径/诊断不丢字符，续行仍在块注释内），`#error` 单行
+  ≤约 807 字符、压成单行且中和单/双引号、`/*`、`*/`、`//`、控制字符与行尾反斜杠，
+  避免路径/诊断中的引号或 50KB 诊断造成词法错误、长行截断；两文件都必然在 #error 处失败。
+  读取/解码失败、-L 列表/缺文件、输出路径冲突/不安全 basename、`--check`、成功翻译（含
+  成功无 async 清理旧输出）**不毒化**；毒化写入本身 I/O 失败报 E1001（原诊断在前、E1001
+  在后）并回滚，绝不覆盖源文件。
+* **批量 -L 失败语义**：读取阶段任一失败仍不写任何输出（也不毒化）；读取全部成功后，
+  成功项（含无 async 的陈旧输出清理）与失败项的毒化输出组成**同一次原子提交**，失败项
+  各自毒化、聚合诊断、exit 1，成功项正常落盘。若提交 I/O 失败（如目标为目录）整体回滚，
+  报 E1001 并同时保留原始翻译诊断。批量失败时 stdout 仍按序报告已提交成功项的
+  `Generated:`/`No async functions:`，Summary 明确 `... failed, ... poisoned`；单文件
+  失败 stdout 为空；`--check` 失败不写不删不毒化且 stdout 不打印 Generated/摘要；
+  `--quiet` 失败仍毒化、stdout 空、诊断在 stderr。
 
 退出码：0 成功；1 读取/翻译/校验/IO 错误；2 argparse 用法错误。
 无 `_async` 函数时不生成新文件；若同目录存在旧的 `.coro`/`.coro.h`，默认删除
@@ -56,11 +75,13 @@ C99 函数翻译成基于 `ctx.h` / 模板 V2.2 的状态机代码。旧的 `cor
     def translate_file(input_path, *, enable_line: bool = False,
                        check: bool = False) -> TranslationResult
     def output_paths(input_path) -> tuple[Path, Path]
+    POISON_MARKER = "CTX_CO_TRANSLATION_FAILED"
     def main(argv: list[str] | None = None) -> int
 
 `translate_source` 只分析并生成字符串，绝不写文件；`translate_file` 是可选封装，
-默认会原子写入输出（`check=True` 时只分析）。批量 CLI 会先翻译全部分析，任一文件
-失败则不写任何输出；写入使用同目录临时文件 + `os.replace`。
+默认会原子写入输出（`check=True` 时只分析、不写不删不毒化）；翻译阶段失败时毒化
+`.coro`/`.coro.h` 后再抛原始 TranslationError。批量 CLI 读取全部源后，成功项与失败项
+毒化输出一次原子提交；写入使用同目录临时文件 + `os.replace`，失败回滚并报 E1001。
 
 ===============================================================================
 支持的语言子集（安全模型、完整限制与验证方法见 docs/翻译脚本安全与验证.md 与 tests/README.md）
@@ -84,7 +105,8 @@ C99 函数翻译成基于 `ctx.h` / 模板 V2.2 的状态机代码。旧的 `cor
   callback 自身无用户形参）生成 `(void)<func>;`，使源文件中原始 static 函数体被视为
   已使用，避免 `-Wunused-function`（`-Werror`），且不会被与函数同名的用户参数遮蔽。
 * 宏定义/任何预处理指令（字符串/注释外）中出现 `_async/_await/_await_static/_yield`
-  直接报错（不支持宏展开）；普通非 async 代码中出现活动挂起/`_async` token 报错。
+  或 `_scope/_clean` 直接报错（不支持宏展开/宏隐藏 clean 关键字）；普通非 async 代码中
+  出现活动挂起/`_async` token 报错（普通函数里的 `_scope/_clean` 同步宏用法保持原样）。
 * 重复 async 名、生成符号 `_co_<name>`/`_cocb_<name>`/`_coval_<name>` 与源标识符冲突、
   `_coretval_`、`_ctxgen_*` 保留前缀冲突、源文件 `#define`/`#undef` 重命名或引用生成符号
   一律报错（E3008）。
@@ -115,6 +137,7 @@ async 函数体内语句：
   `(TYPE){...}` 赋值；提升数组带任何初始化器报 E3011；未提升数组保留初始化器。
 * `if/else`、`while`、`do...while`、`for`、`switch/case/default`、`break`、
   `continue`、`return`、`goto`、用户标签；非复合子语句生成时加花括号。
+* `_scope { ... } _clean { ... }` 任务安全取消块（仅 async 体内；详见下文“任务安全取消”）。
 * `return`：void 只能无表达式；非 void 必须有表达式，写 `_coretval_` 后跳转到
   `_ctxgen_end_<func>`；无用户 return 时不生成该标签。
 * `goto` 目标必须在本函数内且标签唯一；标签/成员名/tag/类型名/字面量/注释不参与
@@ -146,6 +169,9 @@ async 函数体内语句：
     `-Wunused-value`；等待类宏可能展开为 `cond; co->something = 0` 的多语句形式）。
   - `_await` 后：`#ifndef __ctx_customize_no_free_<callee>` 释放 `co->son->prv_data`
     与 `co->son`；`#endif`；然后 `co->son = NULL;`。`_await_static` 不释放只置空。
+    **在 free 块之前**（retval/接收者完成后）生成 `if(co->son != NULL)
+    co->son->father = NULL;`，`_await_static`/no-free 同样有此行，避免子对象完成后仍
+    保留 stale father 链导致后续 destroy 静态子对象时回走已释放父链。
   - `_yield`：`co->step=N; ctx_coro_wake(co,0); return 0;` 后标签。
   - 未提升的声明初始化变量在恢复标签后直接初始化（保留 `const` 等类型）；提升变量
     在恢复标签后写帧字段。
@@ -159,6 +185,9 @@ async 函数体内语句：
   文本不算使用）；所有生成标签都确有引用；switch 的 case/default 前统一补
   `/* fall through */` 注释避免 `-Wimplicit-fallthrough`；static async 的 callback
   顶部补 `(void)<func>;` 保持原 static 函数体“已使用”避免 `-Wunused-function`。
+* 取消状态机（所有 async 函数，含无 `_scope`）：callback 开头（step switch 之前）生成
+  clean 检查前缀；wrapper 在 `co->step = 0;` 后初始化 `co->ctx_clean_num = 0;`；callback
+  正常结束路径（end 标签后、`if(co->father == NULL)` 之前）复位 `co->ctx_clean_num = 0;`。
 * 源注释处理：仅 async 函数体（`{...}` 内）的源注释保留——`render` 直接复制表达式源码
   切片（token 之间/行尾注释），`_flush_comments_before` 按 token 间隙输出语句前/后与
   块内独立注释，多行注释保留原文。函数体之外（文件顶、普通函数/main、函数签名、函数
@@ -168,10 +197,75 @@ async 函数体内语句：
   不会生效，也不会被改写）。
 * `FunctionPlan.frame_fields` 仅列出参数与提升局部变量的字段文本；返回字段
   `_coretval_` 不列入其中。`StepInfo` 同时提供 `receiver_name` 与别名 `receiver`。
+  `FunctionPlan.clean_scopes` 列出全部 `CleanScopeInfo`（默认空）；metadata `清理点:` 与
+  `--explain` 的 `clean_scopes:` 展示 id/path/label/parent/line/column/has_suspend/
+  forced_promoted。
 * 生成后自检：重新词法分析生成输出，核对无活动异步/标记 token、step 集合与标签
   一一对应且从 1 连续、标签唯一且无未使用标签、提升字段存在且引用均为帧访问、
-  头文件保护宏合法、`#line` 合法且转义安全、符号无冲突；失败报 E4001 且不写文件。
+  头文件保护宏合法、`#line` 合法且转义安全、符号无冲突；clean 取消前缀位于所有 callback
+  step switch 之前、has_suspend scope 的 case/id 赋值/clean label/末尾分支、非取消 scope
+  无 label/case/id 赋值、wrapper/正常结束复位、生成标签（step/end/clean/break/continue）
+  唯一且引用闭合；失败报 E4001 且不写正常输出（翻译阶段失败默认写毒化输出）。
   自检失败绝不留下输出。
+
+任务安全取消 `_scope { ... } _clean { ... }`（task-16）：
+* 配对：`_scope` 后必须紧跟 `{...}`，随后必须紧跟 `_clean { ... }`（两者之间不得有分号/
+  普通语句；clean 后可有普通空语句）。缺块/缺配对/多余 `_clean`/单独出现 → E3012；
+  不能直接作为 if/else/while/do/for/switch 的无花括号子语句（含 label: 包一层）→ E3012，需
+  `{ ... }` 包裹（源文件宏展开 `if(c) do{...}while(0); {...}` 会让 clean 脱离控制体）。
+* `_scope`/`_clean` 是 async 体内保留关键字：作参数/局部/标签/async 函数名 → E3008；
+  出现在表达式/挂起实参/声明初始化/普通语句位置 → E3012；clean 内出现 → E3013。
+* 仅 `has_suspend=true` 的 scope 参与取消状态机（scope body token 区间含任一
+  `_await/_await_static/_yield`，含嵌套 scope；向上闭包：父 scope 也为 true）。无挂起
+  scope 活跃期间任务不可能被挂起/销毁：不写 `ctx_clean_num`、不生成 label/prologue case/
+  high-bit 末尾逻辑，但保留 `_scope { ... } _clean { ... }` 正常形态，正常 fallthrough 与
+  早退仍执行其 clean 体（早退时内联）。
+* 正常路径：进入 has_suspend scope body 首部写 `co->ctx_clean_num = <id>;`；fallthrough
+  进入 `_clean { <label>: ; ... clean 体 ... }`；clean 末尾：
+  - 非顶层：`if(co->ctx_clean_num & 0x8000) goto <parent_label>; else co->ctx_clean_num =
+    <parent_id>;`（parent 必为 has_suspend scope）
+  - 顶层：`if(co->ctx_clean_num & 0x8000){ co->ctx_clean_num = 0x8000; return 0; } else
+    co->ctx_clean_num = 0;`
+  无挂起 scope 正常结束不改变 `ctx_clean_num`。
+* callback 前缀（所有 async 函数，`(void)_ctxgen_priv;` 之后、step switch 之前）：有
+  has_suspend scope 时 `if(co->ctx_clean_num & 0x8000){ switch(co->ctx_clean_num &
+  0x7FFF){ case <id>: goto <label>; ... default: return 0; } }`；否则
+  `if(co->ctx_clean_num & 0x8000){ return 0; }`。ctx_clean_num 因此永不指向无 case 的
+  scope。label=`_ctxgen_clean_<func>_<path>`，id 按源码先序 1..N，path 为嵌套路径
+  （1、1_1、1_2、2、2_1…），parent_id 为直接外层 scope id（顶层 0）；N 上限
+  `MAX_CLEAN_SCOPES = 0x7FFF`（超出 E3015）。`CleanScopeInfo` 加入公共 API（id/path/
+  label/line/column/parent_id/has_suspend/forced_promoted）；非取消 scope 的 label 字段仍
+  记录但不在生成物发射。
+* 完整 finally 早退：return（非 void 先写 `_coretval_`，void 无；仅当有活动 scope 时做
+  清理）→ 内联所有活动 scope（含非取消 scope）clean 体（内→外，每个独立 `{ ... }`）→
+  `ctx_clean_num = 0;` → 正常结束路径 `goto end`。跨出 scope 的 break/continue → 内联
+  被退出 scope clean（内→外）→ 恢复目标层最近的活动 has_suspend scope id（无则 0）→
+  `goto _ctxgen_break_<func>_<n>;` / `goto _ctxgen_continue_<func>_<n>;`；离开当前 scope
+  层级的 goto → 内联被退出 clean → 恢复目标层最近 has_suspend id/0 → 用户标签；同层
+  goto 与不跨 scope 的 break/continue 保持原样。
+  **注意**：`ctx.h` 中 `_scope` 展开为 `do`，字面 break/continue 会被 do-while 捕获，因此
+  只有跨出至少一层 scope 的 break/continue 改写为生成 goto 标签（目标 loop/switch 共用
+  稳定序号 n；break 标签在目标闭花括号之后，continue 标签在目标循环体末尾、闭花括号
+  之前；仅实际被引用时输出，`: ;` 结尾），非跨 scope 保留字面 break/continue。return/
+  goto 天然跳出 do-while，无需改写。内联副本抑制源注释/flush/#line/rendered_spans；
+  正常 `_clean` 块保留注释与 `#line`。
+* `_clean` 内限制（E3013）：禁止 `_await/_await_static/_yield/_async`、`_scope/_clean`、
+  return、goto、用户标签、static/extern 局部、`_var_local/_var_frame`、越界 break/
+  continue；允许普通同步语句、auto 局部（clean 内声明局部不强制提升）、本地 if/循环/
+  switch；本地 switch 的 case/default 允许（内联副本随独立 switch 复制，不算重复标签），
+  外层 switch 的 case 落入 clean 或 switch/case 不同 clean 深度 → E3014，clean 内无
+  switch 的 case/default → E3013。goto 进入/跨入/兄弟 scope → E3014；goto 离开 scope
+  允许（内联 clean）。
+* clean 变量安全：仅当 scope.has_suspend 时，clean 体中引用、且声明在 clean lbrace 之前
+  并且作用域覆盖 clean 的参数/auto 局部：参数已入帧；auto 局部强制提升并加入该 scope
+  的 `forced_promoted`（仅 auto 局部变量名，不含参数/clean 内声明；即使本会被 liveness/
+  escape 提升也记录）；`_var_local` 直接 E3007（原因含“在可取消 _clean 中被引用”）；强制
+  提升数组带初始化器按 E3011（诊断注明因 clean 强制提升；可先声明后逐元素赋值或移出
+  scope）；static/extern/全局跳过。无挂起 scope 不强制。正常 CFG 遍历 body 与 clean body。
+* 源宏：PP 指令（跳过字符串/注释）出现 `_scope/_clean` → E3006（宏中隐藏 clean 关键字）；
+  `#define` 名或替换体非形参引用 `ctx_clean_num/_scope/_clean` → E3008；`ctx_clean_num`、
+  `_scope`、`_clean` 已加入模板宏敏感名。普通函数体中原样同步使用 `_scope/_clean` 不解析
+  不报错。
 
 自动提升与 `_var_local`（第 8 节）：
 * 基于 CFG 的后向活跃性分析（保守过近似）：表达式中的引用尽量多算；控制流边只多
@@ -236,11 +330,16 @@ async 函数体内语句：
 * 不做宏展开；不处理包含文件；宏定义/指令含异步关键字报 E3006；`#if` 条件中的
   `_async` 定义报 E3001；async 函数体内的任何预处理指令报 E3006；条件编译不配对
   报 E3006。
-* 文件内宏安全校验（E3006，诊断指向 `#define` 指令位置并含宏名/变量/调用行）：
+* 文件内宏安全校验（E3006/E3007，诊断指向 `#define` 指令位置并含宏名/变量/调用行）：
   - 若某宏在 async 函数中被实际使用（按定义/undef 先后取使用点活动定义，并沿源宏链
-    传递），其替换体自由标识符命中该函数将被移入协程帧的名字（参数或 promoted 局部）
-    → 报错；建议把局部作为宏实参传入或展开宏。未使用宏、仅普通函数使用、宏定义在
-    使用点之后、宏形参名/成员名不误报；`#define G g` 引用全局且该函数无同名帧变量允许。
+    传递），其替换体自由标识符命中**使用点词法可见**的 auto 局部/参数（params +
+    locals_order 中 `scope_start <= use_tok.start < scope_end`、storage auto 的变量；
+    不依赖该变量是否已被普通 token 活跃性/地址分析 promoted）→ 命中普通 auto 局部/参数
+    报 E3006；命中 `_var_local` 报 E3007（宏体不会随留栈/改写更新，可能绑定同名全局或
+    跨挂起失效）。建议把局部作为宏实参传入或展开宏。未使用宏、仅普通函数使用、宏定义
+    在使用点之后、宏形参名/成员名、局部块已结束（使用点不可见，宏应绑定同名全局）均
+    不误报；`#define G g` 引用全局且使用点无同名可见局部允许。这闭合了“宏体引用局部不
+    被活跃性看到 → 不提升 → 也不检查”的鸡生蛋缺口（含 clean 内宏引用与 `_var_local`）。
   - 函数宏形参在替换体中被 `#`/`##` 直接或经宏链 stringize/paste，且 async 函数调用
     时对应实参引用帧驻留变量（会被改写为 `_ctxgen_priv->x`）→ 报错；非帧栈局部/全局/
     字面量实参、普通（非 #/##）宏形参允许；GNU `, ##__VA_ARGS__` 逗号消去不算粘贴。
@@ -305,7 +404,8 @@ async 函数体内语句：
 错误码（稳定；消息为中文，CLI 以 `file:line:column: error [CODE]: message`
 及源代码行摘要输出）
 ===============================================================================
-E1001 读取/解码/写入/输出路径冲突/不安全 basename/原子替换错误
+E1001 读取/解码/写入/输出路径冲突/不安全 basename/原子替换错误（含毒化写入失败并回滚；
+      不毒化源读取/冲突错误；毒化失败时保留原始翻译诊断在前、E1001 在后）
 E2001 词法错误（未闭合注释/字符串/字符、非法续行、非法字符）
 E3001 `_async` 用法不支持（非定义、非首 token、嵌套、原型、条件编译中、非 async 区）
 E3002 函数签名/返回类型不支持（含冲突存储类、自动/寄存器存储类、函数指针/数组返回等）
@@ -314,16 +414,27 @@ E3004 语句/声明语法不支持或无法解析（局部 typedef/类型定义�
       带括号声明符、调用形态赋值 LHS、内联汇编、`_Generic`、`_Pragma`、
       `_Static_assert`、不支持的表达式语法等）
 E3005 挂起形式不支持（位置/形态/嵌套/非 async 代码中的挂起 token）
-E3006 预处理指令/宏含异步关键字、async 函数体内预处理指令、条件编译不匹配、
-      文件内宏自由引用帧驻留变量、#/## stringize/paste 帧驻留实参
-E3007 `_var_local` 安全性校验失败
+E3006 预处理指令/宏含异步关键字或 `_scope/_clean`、async 函数体内预处理指令、条件编译
+      不匹配、文件内宏替换体自由引用使用点可见的局部/参数、#/## stringize/paste
+      帧驻留实参
+E3007 `_var_local` 安全性校验失败（含被源文件宏替换体自由引用）
 E3008 名称/符号冲突或保留标识符冲突（含 `_ctxgen_`、`_coretval_`、生成符号冲突、
       重复 async 名、参数-局部/局部-局部重名、源文件宏 #define/#undef 生成符号、
-      源文件活动宏与生成模板/运行时标识符碰撞）
+      源文件活动宏与生成模板/运行时标识符碰撞、`_scope/_clean` 作参数/局部/标签/函数名、
+      宏体引用 `ctx_clean_num`）
 E3009 变量声明/存储类/`_var_*` 冲突，static/extern+await 初始化，VLA，声明缺类型等
 E3010 控制流错误（goto 目标缺失、重复标签、break/continue 上下文、return 类型不匹配）
 E3011 提升变量初始化形式不支持（提升数组带初始化/字符串初始化/空初始化列表等）
-E4001 生成后自检失败或内部生成错误（绝不写出输出）
+E3012 `_scope`/`_clean` 语法/配对/位置错误（缺块、缺配对 `_clean`、多余 `_clean`、
+      `_scope` 无 `_clean`、中间分号、作为 if/else/while/do/for/switch 无花括号子语句、
+      `_scope/_clean` 出现在表达式/实参/初始化等非语句位置）
+E3013 `_clean` 内容不支持（`_await/_await_static/_yield/_async`、嵌套 `_scope/_clean`、
+      return/goto/用户标签/static/extern/`_var_local/_var_frame`、越界 break/continue、
+      无 switch 的 case/default 等）
+E3014 scope 控制流跨越不支持（goto 进入/跨入/兄弟 scope、外层 switch 的 case 落入
+      clean、switch 与 case 不在同一 clean 作用域深度等）
+E3015 clean 编号/资源限制（scope 数超过 `MAX_CLEAN_SCOPES = 0x7FFF` 等）
+E4001 生成后自检失败或内部生成错误（不写正常输出；翻译阶段失败默认写毒化 #error 输出）
 
 唯一规格解释说明：第 7 节“每个挂起点分配全局递增 step（从 1）”与第 10 节“每个函数
 的 step 集合…连续从 1 开始”结合模板 V2.2/旧输出，实现为**每个函数内按源码顺序从 1
@@ -348,8 +459,11 @@ __all__ = [
     "Diagnostic",
     "TranslationError",
     "StepInfo",
+    "CleanScopeInfo",
     "FunctionPlan",
     "TranslationResult",
+    "MAX_CLEAN_SCOPES",
+    "POISON_MARKER",
     "translate_source",
     "translate_file",
     "output_paths",
@@ -405,6 +519,20 @@ class StepInfo:
 
 
 @dataclass
+class CleanScopeInfo:
+    """一个 `_scope { ... } _clean { ... }` 清理点的计划信息。"""
+
+    id: int
+    path: str
+    label: str
+    line: int
+    column: int
+    parent_id: int
+    has_suspend: bool = False
+    forced_promoted: List[str] = field(default_factory=list)
+
+
+@dataclass
 class FunctionPlan:
     """一个 async 函数的分析计划（供测试与 `--explain`）。"""
 
@@ -423,6 +551,7 @@ class FunctionPlan:
     user_labels: List[str] = field(default_factory=list)
     address_escaped: List[str] = field(default_factory=list)
     all_locals: List[str] = field(default_factory=list)
+    clean_scopes: List[CleanScopeInfo] = field(default_factory=list)
 
 
 @dataclass
@@ -441,6 +570,12 @@ class TranslationResult:
 ASYNC_KEYWORDS = ("_async", "_await", "_await_static", "_yield")
 SUSPEND_KEYWORDS = ("_await", "_await_static", "_yield")
 VAR_MARKERS = ("_var_local", "_var_frame")
+CLEAN_KEYWORDS = ("_scope", "_clean")
+CLEAN_FIELD = "ctx_clean_num"
+CLEAN_HIGH_BIT = 0x8000
+CLEAN_ID_MASK = 0x7FFF
+MAX_CLEAN_SCOPES = 0x7FFF
+POISON_MARKER = "CTX_CO_TRANSLATION_FAILED"
 RESERVED_PREFIX = "_ctxgen_"
 CORETVAL_NAME = "_coretval_"
 
@@ -460,6 +595,8 @@ TEMPLATE_MACRO_SENSITIVE = frozenset({
     "ctx_coro_init", "ctx_coro_wake",
     # 多核模板条件/临界区宏
     "_LTX_CRITICAL_INTO", "_LTX_CRITICAL_OUTO", "ltx_cfg_CORE_NUM",
+    # clean/取消状态字段与保留关键字（_scope/_clean 宏形态保留在生成代码中）
+    "ctx_clean_num", "_scope", "_clean",
 })
 
 C_KEYWORDS = frozenset({
@@ -1075,6 +1212,232 @@ class _FileTranslation:
     result: TranslationResult
 
 
+def _poison_normalize_text(text: object) -> str:
+    """把任意文本压成单行可打印文本（换行/控制字符→空格，空白折叠，拆开 `??`）。
+
+    C0/C1 控制字符（0x00–0x1F、0x7F、0x80–0x9F）、U+2028/U+2029、BOM/非字符
+    U+FEFF/U+FFFE/U+FFFF 及 lone surrogate（U+D800–U+DFFF）都替换为空格，保证输出
+    可安全 UTF-8 编码、不会把不可见/代理字符带入 C 源；Windows 路径反斜杠保留。
+    """
+
+    s = str(text)
+    s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    out: List[str] = []
+    for ch in s:
+        o = ord(ch)
+        if (
+            o < 0x20
+            or o == 0x7F
+            or 0x80 <= o <= 0x9F
+            or 0xD800 <= o <= 0xDFFF
+            or ch in ("\u2028", "\u2029", "\ufeff", "\ufffe", "\uffff")
+        ):
+            out.append(" ")
+        else:
+            out.append(ch)
+    s = "".join(out)
+    # 拆开连续 '?'：防止 C 编译器（尤其 -trigraphs/旧嵌入式编译器）把 ??/ 等
+    # 当作 trigraph（??/ → 反斜杠，行尾会拼接下一物理行）。
+    s = re.sub(r"\?{2,}", lambda m: " ".join(m.group(0)), s)
+    return re.sub(r"[ \t\f\v]+", " ", s).strip()
+
+
+def _neutralize_comment_tokens(text: str) -> str:
+    """反复拆开 `/*`、`*/`、`//`，直到没有残留（防止重叠序列如 `///`、`*/*`）。
+
+    每次替换都会插入一个空格，实测所有 `/*\\?` 长度 ≤8 组合至多 2 轮收敛；仍设 64 轮
+    上限，超限时采用 fail-safe：在每个 `*`、`/` 后插入空格，彻底拆散任何残留分隔符。
+    """
+
+    s = text
+    for _ in range(64):
+        new = s.replace("*/", "* /").replace("/*", "/ *").replace("//", "/ /")
+        if new == s:
+            return new
+        s = new
+    return "".join(ch + (" " if ch in "*/" else "") for ch in s)
+
+
+def _poison_comment_line(text: object) -> str:
+    """用于块注释单行内容的净化：中和 */ 与 /*；行尾反斜杠改为 `_` 防续行。
+
+    引号/双引号在块注释中是普通字符，保留原文；`??` 已在 `_poison_normalize_text`
+    拆开，不会形成 trigraph 续行。行尾反斜杠若保留会在翻译阶段 2 与下一物理行拼接
+    （即使中间有空格，GCC `-Werror` 也会报 `backslash and newline separated by space`），
+    因此统一替换为等长 `_`（不用 `/`，避免与前一字符 `*`/`/` 组成 `*/`/`//`）。
+    """
+
+    s = _poison_normalize_text(text)
+    s = _neutralize_comment_tokens(s)
+    if s.endswith("\\"):
+        s = re.sub(r"\\+$", lambda m: "_" * len(m.group(0)), s)
+    return s
+
+
+_POISON_COMMENT_WIDTH = 1000
+
+
+def _poison_wrap_comment(
+    prefix: str,
+    text: object,
+    *,
+    cont_prefix: str = " *   ",
+    width: int = _POISON_COMMENT_WIDTH,
+) -> List[str]:
+    """把一条注释内容净化并按 `width` 折行，返回完整的块注释行（含前缀）。
+
+    * 先经 `_poison_comment_line` 净化：中和 `*/`/`/*`、换行/控制字符、行尾反斜杠；
+    * 优先在空格处折行，断点空格保留在上一行行尾，因此按前缀剥除后拼接即可无损还原
+      完整诊断文本；超长 token（如 50KB 单行诊断/超长路径）硬切，不丢字符；
+    * 续行均使用以 `" *"` 开头的 `cont_prefix`，始终位于块注释内且不会产生新的 `*/`；
+    * 每行含前缀总长度 ≤ `width`；若某行（最后一个词/硬切）以反斜杠结尾，则把行尾
+      连续反斜杠替换为等长 `_`（不用 `/`，避免与行尾 `*`/`/` 组成 `*/`、`//`），
+      防止反斜杠续行或 GCC 严格告警。
+    """
+
+    if not prefix.startswith(" *") or not cont_prefix.startswith(" *"):
+        raise ValueError("poison comment prefixes must stay inside a block comment")
+    s = _poison_comment_line(text)
+    if not s:
+        return [prefix.rstrip()]
+    words = s.split(" ")
+    out: List[str] = []
+    cur_prefix = prefix
+    cur = prefix
+    has_content = False
+
+    def flush(line: str) -> None:
+        # 行尾反斜杠（即使后面还有断行保留的空格）都替换为 `_`，防止 C 行拼接或
+        # GCC `backslash and newline separated by space` 告警。
+        if re.search(r"\\+[ \t]*$", line):
+            line = re.sub(r"\\+(?=[ \t]*$)", lambda m: "_" * len(m.group(0)), line)
+        out.append(line)
+
+    for word in words:
+        sep = " " if has_content else ""
+        if len(cur) + len(sep) + len(word) <= width:
+            cur += sep + word
+            has_content = True
+            continue
+        if has_content:
+            # 在该词前断行；把分隔空格留在上一行行尾，保证完整文本可无损还原。
+            flush(cur + (" " if len(cur) < width else ""))
+            cur_prefix = cont_prefix
+            cur = cont_prefix
+            has_content = False
+        remaining = word
+        while remaining:
+            capacity = width - len(cur_prefix)
+            if not has_content:
+                cut = max(1, capacity)
+                if len(remaining) <= cut:
+                    cur = cur_prefix + remaining
+                    has_content = True
+                    remaining = ""
+                    break
+                while cut > 1 and remaining[cut - 1] == "\\":
+                    cut -= 1
+                chunk = remaining[:cut]
+                remaining = remaining[cut:]
+                flush(cur_prefix + chunk)
+                # 首个物理行用首行前缀（如 " * Source file: "），后续硬切续行改用
+                # cont_prefix，避免每行重复字段标签。
+                cur_prefix = cont_prefix
+                cur = cur_prefix
+                has_content = False
+            else:
+                # 当前行已有内容（仅当单词可完整放入才会走到这里）。
+                cur += " " + remaining
+                has_content = True
+                remaining = ""
+    if has_content:
+        flush(cur)
+    return out
+
+
+def _poison_error_line(text: object, max_len: int = 800) -> str:
+    """用于 `#error` 单行消息的净化：中和注释/引号/控制字符并限制长度。
+
+    单引号与双引号都替换为空格并重新折叠空白（不再产生任一引号字符），避免路径或诊断
+    中的不配对 `'` 让 GCC/Keil/IAR 先报 `missing terminating ' character` / 词法错误；
+    `/*`、`*/`、`//` 均被拆开，`??` 已由 normalize 拆开，换行/控制字符压成空格，
+    行尾连续反斜杠替换为等长 `_`（补空格仍会触发 GCC `backslash and newline separated
+    by space` 告警，替换为 `/` 又可能与行尾 `*`/`/` 组成 `*/`/`//`，故用 `_`）；替换后
+    再做一次循环净化，保证结果不含 `'`、`"`、`/*`、`*/`、`//`、换行且不以反斜杠结尾，
+    单行 ≤ `max_len`（调用方再加 `#error ` 前缀）。
+    """
+
+    s = _poison_normalize_text(text)
+    s = s.replace("'", " ").replace('"', " ")
+    s = _neutralize_comment_tokens(s)
+    s = re.sub(r"[ \t]+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len - 3].rstrip() + "..."
+    if s.endswith("\\"):
+        s = re.sub(r"\\+$", lambda m: "_" * len(m.group(0)), s)
+    s = _neutralize_comment_tokens(s)
+    return s
+
+
+def _render_poison_output(
+    source: Path,
+    kind: str,
+    diagnostics: Sequence[Diagnostic],
+) -> str:
+    """生成确定性的毒化输出（.coro / .coro.h）：marker 首行 + 完整诊断注释 + #error。
+
+    两个输出独立生成、互不 include，避免同一失败被重复报两条 #error。内容不含时间戳，
+    统一 LF/UTF-8；源路径/诊断中的注释终止符、换行/控制字符、行尾反斜杠与 trigraph 均被
+    中和。注释按 ≤1000 列折行（保留全部诊断/路径字符，超长 token 硬切），#error 为单行
+    ≤约 807 字符且不含任一引号字符与注释起始符，确保毒化文件是合法 C 且在 #error 处失败。
+    """
+
+    target = ".coro.h" if kind == "header" else ".coro"
+    safe_diags: List[Diagnostic] = list(diagnostics)
+    if not safe_diags:
+        safe_diags = [Diagnostic("E4001", "翻译失败（未提供诊断）", str(source), 1, 1)]
+    lines: List[str] = [
+        f"/* {POISON_MARKER}: translation failed; previous output has been replaced; DO NOT COMPILE.",
+        " *",
+        f" * Poisoned output target: {target}",
+    ]
+    # 超长源路径/诊断全部折行，避免 50KB 单行注释超出 C99 逻辑行下限或嵌入式编译器限制。
+    lines.extend(_poison_wrap_comment(" * Source file: ", source, cont_prefix=" *   "))
+    lines.extend([
+        f" * Translation failed with {len(safe_diags)} diagnostic(s); the old generated output is no longer valid.",
+        " * Diagnostics (code, file:line:column, message):",
+    ])
+    for idx, d in enumerate(safe_diags, 1):
+        code = _poison_comment_line(d.code)
+        loc = _poison_comment_line(f"{d.file}:{d.line}:{d.column}")
+        msg = _poison_comment_line(d.message)
+        lines.extend(_poison_wrap_comment(
+            " *   ",
+            f"[{idx}] [{code}] {loc}: {msg}",
+            cont_prefix=" *     ",
+        ))
+    if len(safe_diags) > 1:
+        lines.append(
+            f" * Primary diagnostic is repeated in the #error line; "
+            f"{len(safe_diags) - 1} additional diagnostic(s) are listed above."
+        )
+    lines.append(" * Fix the source file and run the translator again; this poisoned output will be replaced.")
+    lines.append(" */")
+    primary = safe_diags[0]
+    primary_loc = f"{primary.file}:{primary.line}:{primary.column}"
+    error_body = _poison_error_line(
+        f"{POISON_MARKER}: {primary.code} {primary_loc}: {primary.message}"
+    )
+    lines.append(f"#error {error_body}")
+    return "\n".join(lines) + "\n"
+
+
+def _should_poison_diagnostics(diags: Sequence[Diagnostic]) -> bool:
+    """翻译阶段错误是否应写入毒化输出：E2xxx/E3xxx/E4xxx 毒化；E1xxx（读取/IO/冲突）不毒化。"""
+
+    return bool(diags) and all(not d.code.startswith("E1") for d in diags)
+
+
 def _unlink_quiet(path: Path) -> None:
     try:
         path.unlink()
@@ -1124,14 +1487,24 @@ def _restore_bytes(path: Path, old: Optional[bytes]) -> None:
         pass
 
 
-def commit_results(translations: Sequence[_FileTranslation], *, check: bool) -> None:
-    """批量原子提交：先准备全部临时文件，再替换/删除；失败回滚并报 E1001。"""
+def commit_results(
+    translations: Sequence[_FileTranslation],
+    *,
+    check: bool,
+    poisoned: Sequence[Tuple[Path, Sequence[Diagnostic]]] = (),
+) -> None:
+    """批量原子提交：成功输出 + 陈旧清理 + 失败毒化输出作为同一事务。
+
+    `poisoned` 为 (源路径, 诊断列表)，每项把 `.coro` 与 `.coro.h` 原子替换为毒化内容；
+    提交 I/O 失败时整体回滚，并在 E1001 之前保留原始翻译诊断。`check=True` 时绝不写/删。
+    """
 
     if check:
         return
 
     writes: List[Tuple[Path, str]] = []
     deletes: List[Path] = []
+    poison_diags: List[Diagnostic] = []
     for item in translations:
         coro, header = output_paths(item.source)
         if item.result.generated:
@@ -1143,8 +1516,22 @@ def commit_results(translations: Sequence[_FileTranslation], *, check: bool) -> 
                 if stale.exists():
                     deletes.append(stale)
 
+    for source, diags in poisoned:
+        coro, header = output_paths(source)
+        writes.append((coro, _render_poison_output(source, "coro", diags)))
+        writes.append((header, _render_poison_output(source, "header", diags)))
+        poison_diags.extend(diags)
+
     if not writes and not deletes:
         return
+
+    def fail_e1001(message: str, exc: OSError) -> TranslationError:
+        return TranslationError([
+            *poison_diags,
+            Diagnostic(
+                "E1001", message, str(exc.filename or ""), 1, 1,
+            ),
+        ])
 
     # 1) 快照旧内容（用于提交失败回滚）
     snapshot: Dict[Path, Optional[bytes]] = {}
@@ -1158,9 +1545,7 @@ def commit_results(translations: Sequence[_FileTranslation], *, check: bool) -> 
             if target.exists():
                 snapshot[target] = target.read_bytes()
     except OSError as exc:
-        raise TranslationError([Diagnostic(
-            "E1001", f"读取已有输出以准备原子替换失败: {exc}", str(exc.filename or ""), 1, 1,
-        )])
+        raise fail_e1001(f"读取已有输出以准备原子替换失败: {exc}", exc)
 
     # 2) 准备全部临时文件
     prepared: List[Tuple[Path, Path]] = []
@@ -1171,9 +1556,7 @@ def commit_results(translations: Sequence[_FileTranslation], *, check: bool) -> 
     except OSError as exc:
         for tmp, _target in prepared:
             _unlink_quiet(tmp)
-        raise TranslationError([Diagnostic(
-            "E1001", f"写入临时输出文件失败: {exc}", str(exc.filename or ""), 1, 1,
-        )])
+        raise fail_e1001(f"写入临时输出文件失败: {exc}", exc)
 
     # 3) 提交（替换 + 删除陈旧输出）；失败则回滚
     touched: List[Path] = []
@@ -1190,9 +1573,7 @@ def commit_results(translations: Sequence[_FileTranslation], *, check: bool) -> 
                 _unlink_quiet(tmp)
         for target in reversed(touched):
             _restore_bytes(target, snapshot.get(target))
-        raise TranslationError([Diagnostic(
-            "E1001", f"原子替换输出失败（已尝试回滚）: {exc}", str(exc.filename or ""), 1, 1,
-        )])
+        raise fail_e1001(f"原子替换输出失败（已尝试回滚）: {exc}", exc)
 
 
 # ============================================================================
@@ -1503,6 +1884,15 @@ class ReturnStmt:
     semi: Token
 
 
+@dataclass
+class ScopeCleanStmt:
+    scope_tok: Token
+    body: Block
+    clean_tok: Token
+    clean_body: Block
+    scope: CleanScopeInfo
+
+
 Stmt = object  # 文档性别名；实际使用上面的 dataclass。
 
 # __all__ 之外、CLI 仍然需要的入口名
@@ -1697,6 +2087,16 @@ class FunctionParser:
         self.has_user_return = False
         self.case_labels: List[CaseLabel] = []
         self.end_tok: Optional[Token] = None
+        # `_scope`/`_clean` 解析状态（task-16）
+        self.clean_scopes: List[CleanScopeInfo] = []
+        self.clean_stack: List[CleanScopeInfo] = []
+        self.clean_child_counts: Dict[int, int] = {}
+        self.clean_ranges: Dict[int, Tuple[int, int]] = {}
+        self.next_clean_id = 0
+        self.in_clean = 0
+        self.switch_clean_stack: List[int] = []
+        self.label_scope_stack: Dict[str, Tuple[int, ...]] = {}
+        self.goto_scope_stacks: List[Tuple[str, Token, Tuple[int, ...]]] = []
 
         self.header: Optional[FunctionHeader] = None
         self.body: Optional[Block] = None
@@ -1766,6 +2166,12 @@ class FunctionParser:
     ) -> VarInfo:
         name = decl.name
         tok = decl.name_token
+        if name in CLEAN_KEYWORDS:
+            raise self._err(
+                "E3008",
+                f"变量名 {name!r} 是 clean/取消保留关键字（_scope/_clean），不能用作变量名",
+                tok,
+            )
         if name in C_KEYWORDS or name in VAR_MARKERS:
             raise self._err("E3004", f"非法变量名 {name!r}", tok)
         if name in self.all_declared_names:
@@ -2082,6 +2488,12 @@ class FunctionParser:
 
         assert name_tok is not None
         name = name_tok.text
+        if name in CLEAN_KEYWORDS:
+            raise self._err(
+                "E3008",
+                f"async 函数名 {name!r} 是 clean/取消保留关键字（_scope/_clean），不能使用",
+                name_tok,
+            )
         if name.startswith(RESERVED_PREFIX):
             raise self._err(
                 "E3008", f"async 函数名 {name!r} 使用了保留前缀 {RESERVED_PREFIX!r}", name_tok
@@ -2236,6 +2648,12 @@ class FunctionParser:
                     "E3003", "每个 async 函数参数都必须具名（不支持未命名参数）", p
                 )
             name_tok = self.advance()
+            if name_tok.text in CLEAN_KEYWORDS:
+                raise self._err(
+                    "E3008",
+                    f"参数名 {name_tok.text!r} 是 clean/取消保留关键字（_scope/_clean），不能使用",
+                    name_tok,
+                )
             if self.peek() is not None and self.peek().text in ("[", "("):
                 raise self._err(
                     "E3003",
@@ -2444,6 +2862,19 @@ class FunctionParser:
         start_tok = self.peek()
         assert start_tok is not None
         specs = self.parse_decl_specs(context="local")
+        if self.in_clean:
+            if specs.storage in ("static", "extern"):
+                raise self._err(
+                    "E3013",
+                    f"_clean 内不允许 {specs.storage} 局部声明（清理必须同步完成，不能依赖持久化/外部状态）",
+                    start_tok,
+                )
+            if specs.marker in VAR_MARKERS:
+                raise self._err(
+                    "E3013",
+                    f"_clean 内不允许生命周期标记 {specs.marker!r}（clean 内局部无需/不能标注）",
+                    start_tok,
+                )
         decls: List[Declarator] = []
         vars_: List[VarInfo] = []
         await_init: Optional[Initializer] = None
@@ -2547,6 +2978,12 @@ class FunctionParser:
         if tok is None:
             raise self._err("E3004", "'=' 后缺少初始化器", decl.name_token)
         if tok.kind == "IDENT" and tok.text in SUSPEND_KEYWORDS:
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    f"_clean 内不允许挂起初始化 {tok.text!r}；_clean 必须同步执行完成",
+                    tok,
+                )
             if tok.text == "_yield":
                 raise self._err(
                     "E3005",
@@ -2589,6 +3026,12 @@ class FunctionParser:
             raise self._err("E3004", "'=' 后缺少初始化表达式", tok)
         has_suspend = any(t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS for t in toks)
         if has_suspend:
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    "_clean 内不允许出现挂起关键字；_clean 必须同步执行完成",
+                    next(t for t in toks if t.text in SUSPEND_KEYWORDS),
+                )
             if specs.storage in ("static", "extern"):
                 raise self._err(
                     "E3009",
@@ -3082,19 +3525,43 @@ class FunctionParser:
         def skipped(idx: int) -> bool:
             return any(lo <= idx <= hi for lo, hi in skip_ranges)
 
-        for t in toks:
+        for idx, t in enumerate(toks):
             if t.kind == "PP":
                 raise self._err("E3006", "async 函数体内不支持预处理指令", t)
             if t.kind != "IDENT":
                 continue
             w = t.text
+            if w in CLEAN_KEYWORDS:
+                prev = toks[idx - 1].text if idx > 0 else None
+                if prev not in (".", "->", "struct", "union", "enum"):
+                    if self.in_clean:
+                        raise self._err(
+                            "E3013",
+                            f"_clean 内不允许出现 {w!r}（不能嵌套 _scope/_clean）",
+                            t,
+                        )
+                    raise self._err(
+                        "E3012",
+                        f"{w!r} 是 _scope/_clean 语句关键字，不能出现在表达式/挂起实参/初始化等位置",
+                        t,
+                    )
             if w == "_async":
+                if self.in_clean:
+                    raise self._err(
+                        "E3013", "_clean 内不允许 _async（不支持的异步/嵌套定义）", t
+                    )
                 raise self._err(
                     "E3001",
                     "async 函数体内不允许出现 _async（不支持嵌套/函数内 async 声明）",
                     t,
                 )
             if w in SUSPEND_KEYWORDS:
+                if self.in_clean:
+                    raise self._err(
+                        "E3013",
+                        f"_clean 内不允许挂起关键字 {w!r}；_clean 必须同步执行完成",
+                        t,
+                    )
                 raise self._err(
                     "E3005",
                     f"挂起关键字 {w!r} 只能出现在受支持的挂起语句形态中（单独成句、简单赋值 RHS、"
@@ -3513,6 +3980,12 @@ class FunctionParser:
             raise self._err("E3004", f"{what} 不能为空表达式", lp)
         for t in toks:
             if t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS:
+                if self.in_clean:
+                    raise self._err(
+                        "E3013",
+                        f"_clean 内不允许挂起关键字 {t.text!r}；_clean 必须同步执行完成",
+                        t,
+                    )
                 raise self._err(
                     "E3005",
                     f"{what} 中不允许出现挂起关键字 {t.text!r}；请把 _await 移到独立语句/赋值中",
@@ -3964,17 +4437,38 @@ class FunctionParser:
         tok = self.advance()
         cond = self._parse_paren_expr("if 条件")
         then_stmt = self.parse_statement()
+        self._reject_unbraced_scope_child(then_stmt)
         else_stmt = None
         if self.peek() is not None and self.peek().text == "else":
             self.pos += 1
             else_stmt = self.parse_statement()
+            self._reject_unbraced_scope_child(else_stmt)
         return IfStmt(tok=tok, cond_tokens=cond, then_stmt=then_stmt, else_stmt=else_stmt)
+
+    def _reject_unbraced_scope_child(self, stmt: object) -> None:
+        """`_scope{}_clean{}` 不能直接作为 if/else/while/do/for/switch 的无花括号子语句。
+
+        源文件同步宏展开 `if(c) do{...}while(0); {...}` 会让 clean 块脱离控制体，
+        与翻译版语义不同；要求用 `{}` 包裹。LabeledStmt 包一层同样拒绝。
+        """
+        inner = stmt
+        while isinstance(inner, LabeledStmt):
+            inner = inner.stmt
+        if isinstance(inner, ScopeCleanStmt):
+            raise self._err(
+                "E3012",
+                "_scope { ... } _clean { ... } 不能直接作为 if/else/while/do/for/switch 的无花括号子语句"
+                "（源文件宏展开时 clean 块会脱离控制体）；请用 { ... } 包裹整个 _scope/_clean",
+                inner.scope_tok,
+            )
 
     def _parse_loop_body(self) -> object:
         self.loop_depth += 1
         self.breakable_depth += 1
         try:
-            return self.parse_statement()
+            body = self.parse_statement()
+            self._reject_unbraced_scope_child(body)
+            return body
         finally:
             self.loop_depth -= 1
             self.breakable_depth -= 1
@@ -4051,6 +4545,12 @@ class FunctionParser:
                     raise self._err("E3004", "for 初始化表达式为空", tok)
                 for t in init_toks:
                     if t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS:
+                        if self.in_clean:
+                            raise self._err(
+                                "E3013",
+                                "_clean 内不允许挂起关键字；_clean 必须同步执行完成",
+                                t,
+                            )
                         raise self._err(
                             "E3005",
                             "for 头（初始化/条件/迭代）中不允许出现挂起关键字；"
@@ -4069,6 +4569,12 @@ class FunctionParser:
             seg = self._collect_for_segment((";", ")"))
             for t in seg:
                 if t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS:
+                    if self.in_clean:
+                        raise self._err(
+                            "E3013",
+                            "_clean 内不允许挂起关键字；_clean 必须同步执行完成",
+                            t,
+                        )
                     raise self._err(
                         "E3005",
                         "for 条件中不允许出现挂起关键字；请改写为循环体内的独立 _await 语句",
@@ -4087,6 +4593,12 @@ class FunctionParser:
             seg2 = self._collect_for_segment((")",))
             for t in seg2:
                 if t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS:
+                    if self.in_clean:
+                        raise self._err(
+                            "E3013",
+                            "_clean 内不允许挂起关键字；_clean 必须同步执行完成",
+                            t,
+                        )
                     raise self._err(
                         "E3005",
                         "for 迭代表达式中不允许出现挂起关键字；请改写为循环体内的独立 _await 语句",
@@ -4120,12 +4632,15 @@ class FunctionParser:
         self.next_switch_id += 1
         switch_id = self.next_switch_id
         self.switch_stack.append(switch_id)
+        self.switch_clean_stack.append(len(self.clean_stack))
         self.breakable_depth += 1
         try:
             body = self.parse_statement()
+            self._reject_unbraced_scope_child(body)
         finally:
             self.breakable_depth -= 1
             self.switch_stack.pop()
+            self.switch_clean_stack.pop()
         return SwitchStmt(tok=tok, expr_tokens=expr, body=body, switch_id=switch_id)
 
     def _collect_case_expr(self) -> List[Token]:
@@ -4167,8 +4682,21 @@ class FunctionParser:
         assert tok is not None
         labels: List[Label] = []
         if tok.text == "case":
+            if self.in_clean and not self.switch_stack:
+                raise self._err(
+                    "E3013",
+                    "_clean 内的 case 必须属于 clean 内部自己的 switch（不能匹配外层 switch）",
+                    tok,
+                )
             if not self.switch_stack:
                 raise self._err("E3010", "case 标签只能出现在 switch 语句体内", tok)
+            if self.switch_clean_stack[-1] != len(self.clean_stack):
+                raise self._err(
+                    "E3014",
+                    "case 与所属 switch 不在同一 clean 作用域层级（禁止通过 switch 跳入 _scope 体/"
+                    "从 _clean 内匹配外层 switch）",
+                    tok,
+                )
             self.pos += 1
             value_tokens = self._collect_case_expr()
             if not value_tokens:
@@ -4184,8 +4712,21 @@ class FunctionParser:
             self.case_labels.append(label)
             labels.append(label)
         elif tok.text == "default":
+            if self.in_clean and not self.switch_stack:
+                raise self._err(
+                    "E3013",
+                    "_clean 内的 default 必须属于 clean 内部自己的 switch（不能匹配外层 switch）",
+                    tok,
+                )
             if not self.switch_stack:
                 raise self._err("E3010", "default 标签只能出现在 switch 语句体内", tok)
+            if self.switch_clean_stack[-1] != len(self.clean_stack):
+                raise self._err(
+                    "E3014",
+                    "default 与所属 switch 不在同一 clean 作用域层级（禁止通过 switch 跳入 _scope 体/"
+                    "从 _clean 内匹配外层 switch）",
+                    tok,
+                )
             self.pos += 1
             colon = self.peek()
             if colon is None or colon.text != ":":
@@ -4199,9 +4740,21 @@ class FunctionParser:
             labels.append(label)
         else:
             name_tok = tok
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    "_clean 内不允许定义用户标签（内联清理副本会复制函数级标签）",
+                    name_tok,
+                )
             if name_tok.kind != "IDENT" or name_tok.text in C_KEYWORDS:
                 raise self._err("E3004", "非法标签名", name_tok)
             name = name_tok.text
+            if name in CLEAN_KEYWORDS:
+                raise self._err(
+                    "E3008",
+                    f"标签名 {name!r} 是 clean/取消保留关键字（_scope/_clean），不能使用",
+                    name_tok,
+                )
             if name.startswith(RESERVED_PREFIX):
                 raise self._err(
                     "E3008",
@@ -4221,6 +4774,7 @@ class FunctionParser:
                 )
             self.user_labels_seen[name] = name_tok
             self.user_labels_order.append(name)
+            self.label_scope_stack[name] = tuple(s.id for s in self.clean_stack)
             labels.append(UserLabel(tok=name_tok, name=name))
 
         nxt = self.peek()
@@ -4268,6 +4822,12 @@ class FunctionParser:
         tok = self.advance()
         self.expect_text(";", "E3010", "break 后缺少 ';'")
         if self.breakable_depth <= 0:
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    "_clean 内的 break 只能指向 clean 内部自己的循环/switch；不能跳出 _clean",
+                    tok,
+                )
             raise self._err("E3010", "break 只能出现在循环或 switch 语句内", tok)
         return BreakStmt(tok=tok)
 
@@ -4275,17 +4835,34 @@ class FunctionParser:
         tok = self.advance()
         self.expect_text(";", "E3010", "continue 后缺少 ';'")
         if self.loop_depth <= 0:
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    "_clean 内的 continue 只能指向 clean 内部自己的循环；不能跳出 _clean",
+                    tok,
+                )
             raise self._err("E3010", "continue 只能出现在循环语句内（不能在 switch 内单独使用）", tok)
         return ContinueStmt(tok=tok)
 
     def _parse_goto(self) -> GotoStmt:
         tok = self.advance()
         target = self.peek()
+        if self.in_clean:
+            raise self._err("E3013", "_clean 内不允许 goto（清理必须同步完成）", tok)
+        if target is not None and target.kind == "IDENT" and target.text in CLEAN_KEYWORDS:
+            raise self._err(
+                "E3012",
+                f"goto 目标 {target.text!r} 是 clean/取消保留关键字，不能作为标签名",
+                target,
+            )
         if target is None or target.kind != "IDENT" or target.text in C_KEYWORDS:
             raise self._err("E3010", "goto 后必须是本函数内的标签名（简单标识符）", target or tok)
         self.pos += 1
         self.expect_text(";", "E3010", "goto 语句后缺少 ';'")
         self.goto_refs.append((target.text, target))
+        self.goto_scope_stacks.append(
+            (target.text, target, tuple(s.id for s in self.clean_stack))
+        )
         return GotoStmt(tok=tok, label_tok=target)
 
     def parse_block(self) -> Block:
@@ -4320,7 +4897,29 @@ class FunctionParser:
             )
         if tok.kind == "PP":
             raise self._err("E3006", "async 函数体内不支持预处理指令", tok)
+        if tok.text in CLEAN_KEYWORDS:
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    f"_clean 内不允许嵌套/出现 {tok.text!r}（clean 必须同步完成，不能嵌套清理）",
+                    tok,
+                )
+            if self.peek(1) is not None and self.peek(1).text == ":":
+                raise self._err(
+                    "E3008",
+                    f"标签名 {tok.text!r} 是 clean/取消保留关键字（_scope/_clean），不能使用",
+                    tok,
+                )
+            if tok.text == "_clean":
+                raise self._err(
+                    "E3012",
+                    "_clean 缺少配对的 _scope { ... }；_clean 只能作为 _scope 块的配对清理块",
+                    tok,
+                )
+            return self._parse_scope_clean()
         if tok.text == "_async":
+            if self.in_clean:
+                raise self._err("E3013", "_clean 内不允许 _async", tok)
             raise self._err(
                 "E3001",
                 "async 函数体内不允许出现 _async（不支持嵌套 async 定义/声明）；"
@@ -4343,16 +4942,26 @@ class FunctionParser:
         if tok.text == "switch":
             return self._parse_switch()
         if tok.text == "return":
+            if self.in_clean:
+                raise self._err("E3013", "_clean 内不允许 return（清理必须同步完成）", tok)
             return self._parse_return()
         if tok.text == "break":
             return self._parse_break()
         if tok.text == "continue":
             return self._parse_continue()
         if tok.text == "goto":
+            if self.in_clean:
+                raise self._err("E3013", "_clean 内不允许 goto（清理必须同步完成）", tok)
             return self._parse_goto()
         if tok.text in ("case", "default"):
             return self._parse_labeled()
         if tok.text in ("_await", "_await_static", "_yield"):
+            if self.in_clean:
+                raise self._err(
+                    "E3013",
+                    f"_clean 内不允许挂起关键字 {tok.text!r}；_clean 必须同步执行完成",
+                    tok,
+                )
             return self._parse_await_statement()
         if tok.text == "else":
             raise self._err("E3004", "else 没有对应的 if", tok)
@@ -4366,6 +4975,12 @@ class FunctionParser:
         if tok.kind == "IDENT" and tok.text not in C_KEYWORDS:
             nxt = self.peek(1)
             if nxt is not None and nxt.text == ":":
+                if self.in_clean:
+                    raise self._err(
+                        "E3013",
+                        "_clean 内不允许定义用户标签（内联清理副本会复制函数级标签）",
+                        tok,
+                    )
                 return self._parse_labeled()
             if self._is_decl_start():
                 return self._parse_decl_statement()
@@ -4380,12 +4995,100 @@ class FunctionParser:
             return self._parse_expression_statement()
         return self._parse_expression_statement()
 
+    def _parse_scope_clean(self) -> ScopeCleanStmt:
+        """解析 `_scope <Block> _clean <Block>`（仅 async 函数体内）。"""
+
+        scope_tok = self.advance()
+        nxt = self.peek()
+        if nxt is None or nxt.text != "{":
+            raise self._err(
+                "E3012",
+                "_scope 后必须紧跟带花括号的 { ... } 块（不接受无花括号、分号或表达式）",
+                nxt or scope_tok,
+            )
+        if self.next_clean_id + 1 > MAX_CLEAN_SCOPES:
+            raise self._err(
+                "E3015",
+                f"clean scope 数量超过上限 {MAX_CLEAN_SCOPES}（0x7FFF）；无法用 15 位 clean id 表示",
+                scope_tok,
+            )
+        parent = self.clean_stack[-1] if self.clean_stack else None
+        parent_id = parent.id if parent is not None else 0
+        child_idx = self.clean_child_counts.get(parent_id, 0) + 1
+        self.clean_child_counts[parent_id] = child_idx
+        self.next_clean_id += 1
+        scope_id = self.next_clean_id
+        path = f"{parent.path}_{child_idx}" if parent is not None else str(child_idx)
+        func_name = self.header.name if self.header is not None else "?"
+        info = CleanScopeInfo(
+            id=scope_id,
+            path=path,
+            label=f"_ctxgen_clean_{func_name}_{path}",
+            line=scope_tok.line,
+            column=scope_tok.column,
+            parent_id=parent_id,
+        )
+        self.clean_scopes.append(info)
+        self.clean_stack.append(info)
+        try:
+            body = self.parse_block()
+            # 取消安全：scope body 子树（含嵌套 scope）内任一 sus 挂起 => 该 scope 可能在
+            # 挂起期间被取消，其 clean 由新 callback 在栈失效后执行。
+            info.has_suspend = any(
+                t.kind == "IDENT" and t.text in SUSPEND_KEYWORDS
+                for t in self.tokens
+                if body.lbrace.start < t.start < body.rbrace.start
+            )
+            cnext = self.peek()
+            if cnext is None or cnext.text != "_clean":
+                raise self._err(
+                    "E3012",
+                    "_scope { ... } 后必须紧跟配对的 `_clean { ... }`（两者之间不得有分号/普通语句）",
+                    cnext or body.rbrace,
+                )
+            clean_tok = self.advance()
+            bnext = self.peek()
+            if bnext is None or bnext.text != "{":
+                raise self._err(
+                    "E3012",
+                    "_clean 后必须紧跟带花括号的 { ... } 块",
+                    bnext or clean_tok,
+                )
+            saved = (self.in_clean, self.breakable_depth, self.loop_depth)
+            self.in_clean += 1
+            self.breakable_depth = 0
+            self.loop_depth = 0
+            try:
+                clean_body = self.parse_block()
+            finally:
+                self.in_clean, self.breakable_depth, self.loop_depth = saved
+            self.clean_ranges[info.id] = (
+                clean_body.lbrace.start, clean_body.rbrace.start,
+            )
+        finally:
+            self.clean_stack.pop()
+        return ScopeCleanStmt(
+            scope_tok=scope_tok,
+            body=body,
+            clean_tok=clean_tok,
+            clean_body=clean_body,
+            scope=info,
+        )
+
     def _validate_control_flow(self) -> None:
-        for name, tok in self.goto_refs:
+        for name, tok, scope_ids in self.goto_scope_stacks:
             if name not in self.user_labels_seen:
                 raise self._err(
                     "E3010",
                     f"goto 目标标签 {name!r} 在本函数内不存在（标签作用域为整个函数）",
+                    tok,
+                )
+            target_ids = self.label_scope_stack.get(name, ())
+            if len(target_ids) > len(scope_ids) or scope_ids[:len(target_ids)] != target_ids:
+                raise self._err(
+                    "E3014",
+                    f"goto {name!r} 会进入/跨入 _scope 或 _clean 作用域；只允许同层跳转或离开"
+                    "（目标作用域栈必须是当前作用域栈的前缀）",
                     tok,
                 )
 
@@ -4563,6 +5266,9 @@ class _CfgBuilder:
             self.prepare(stmt.body)
         elif isinstance(stmt, SwitchStmt):
             self.prepare(stmt.body)
+        elif isinstance(stmt, ScopeCleanStmt):
+            self.prepare(stmt.body)
+            self.prepare(stmt.clean_body)
         elif isinstance(stmt, Block):
             for s in stmt.stmts:
                 self.prepare(s)
@@ -4576,6 +5282,12 @@ class _CfgBuilder:
             return cur
         if isinstance(stmt, EmptyStmt):
             return after
+        if isinstance(stmt, ScopeCleanStmt):
+            # 正常路径：先执行 scope body，fallthrough 后执行 clean body，再继续 after。
+            # 取消路径由各 post 的 escaped/强制提升与 clean 状态机单独处理；提前 return/
+            # break/continue/goto 的正常路径清理由发射器内联（liveness 仍遍历 body+clean）。
+            clean_entry = self.build_stmt(stmt.clean_body, after)
+            return self.build_stmt(stmt.body, clean_entry)
         if isinstance(stmt, ExprStmt):
             if self.fp._pure_address_expr(stmt.tokens):
                 # 纯取地址表达式语句的值被丢弃（`&x;`、`(void)&x;`、`&s.f;` 等）：
@@ -4876,6 +5588,37 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
             if var.scope_start <= susp_tok.start < var.scope_end:
                 post_escaped.add(name)
 
+    # `_clean` 变量安全（task-16）：scope body 子树含挂起时，clean 可能在栈失效后由新
+    # callback 执行；clean 中引用的、入口可见的 auto 局部必须强制提升，`_var_local` 拒绝。
+    clean_forced_by_scope: Dict[int, Set[str]] = {}
+    clean_forced_all: Set[str] = set()
+    clean_varlocal_scopes: Dict[str, List[int]] = {}
+    for scope in fp.clean_scopes:
+        scope.forced_promoted = []
+        if not scope.has_suspend:
+            continue
+        rng = fp.clean_ranges.get(scope.id)
+        if rng is None:
+            continue
+        clean_lo, clean_hi = rng
+        forced: Set[str] = set()
+        for tok in fp.tokens:
+            if not (clean_lo < tok.start < clean_hi):
+                continue
+            var = fp.resolve_map.get(tok.start)
+            if var is None or var.storage != "auto" or var.is_param:
+                continue
+            # 只考虑在 clean 块入口已可见的变量（声明在 clean `{` 之前且作用域覆盖 clean）；
+            # clean 内声明的局部 / 更内层块已结束的变量不需要也不能强制提升。
+            if not (var.scope_start <= clean_lo < var.scope_end):
+                continue
+            if var.marker == "_var_local":
+                clean_varlocal_scopes.setdefault(var.name, []).append(scope.id)
+                continue
+            forced.add(var.name)
+        clean_forced_by_scope[scope.id] = forced
+        clean_forced_all |= forced
+
     diags: List[Diagnostic] = []
     safe_locals: List[str] = []
     address_escaped: List[str] = []
@@ -4927,6 +5670,12 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
                 reasons.append("所在 for 的初始化变量因 for 作用域含挂起/_var_frame 必须全部提升")
             if var.self_await_ref:
                 reasons.append("声明初始化挂起时在实参/obj_expr 中引用了正在声明的变量")
+            if var.name in clean_varlocal_scopes:
+                ids = ", ".join(str(i) for i in clean_varlocal_scopes[var.name])
+                reasons.append(
+                    f"在可取消的 _clean（scope id {ids}）中被引用；scope body 含挂起，"
+                    "取消时栈变量已失效，不能使用 _var_local"
+                )
             if reasons:
                 diags.append(Diagnostic(
                     "E3007",
@@ -4950,7 +5699,14 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
             promote = True
         if var.self_await_ref:
             promote = True
+        if var.name in clean_forced_all:
+            promote = True
         var.promoted = promote
+
+    for scope in fp.clean_scopes:
+        forced = clean_forced_by_scope.get(scope.id)
+        if forced:
+            scope.forced_promoted = [v.name for v in locals_order if v.name in forced]
 
     # 提升数组不得带任何初始化器
     for var in locals_order:
@@ -4964,7 +5720,11 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
             diags.append(Diagnostic(
                 "E3011",
                 f"提升的数组变量 {var.name!r} 不支持初始化器（{kind}）；"
-                "请去掉初始化器后在使用前逐个元素赋值，或改为未提升的栈数组（避免跨挂起/取地址）",
+                + (
+                    "（因 _clean 在可取消挂起后读取而被强制提升）"
+                    if var.name in clean_forced_all else ""
+                )
+                + "请去掉初始化器后在使用前逐个元素赋值，或改为未提升的栈数组（避免跨挂起/取地址）",
                 filename, var.token.line, var.token.column,
             ))
 
@@ -5000,6 +5760,7 @@ def analyze_function(parsed: ParsedFunction) -> FunctionAnalysis:
         user_labels=list(fp.user_labels_order),
         address_escaped=list(address_escaped),
         all_locals=[v.name for v in locals_order],
+        clean_scopes=list(fp.clean_scopes),
     )
     return FunctionAnalysis(
         plan=plan,
@@ -5034,6 +5795,8 @@ def _stmt_first_tok(stmt: object) -> Optional[Token]:
     if isinstance(stmt, (IfStmt, WhileStmt, DoWhileStmt, ForStmt, SwitchStmt,
                          BreakStmt, ContinueStmt, GotoStmt, ReturnStmt)):
         return stmt.tok
+    if isinstance(stmt, ScopeCleanStmt):
+        return stmt.scope_tok
     if isinstance(stmt, LabeledStmt):
         return stmt.labels[0].tok if stmt.labels else None
     return None
@@ -5096,6 +5859,52 @@ class _FunctionEmitter:
         )
         self.comment_cursor = 0
         self.rendered_spans: List[Tuple[int, int]] = []
+        self.clean_scopes: List[CleanScopeInfo] = list(self.plan.clean_scopes)
+        self.scope_by_id: Dict[int, CleanScopeInfo] = {
+            s.id: s for s in self.clean_scopes
+        }
+        self.scope_nodes: Dict[int, ScopeCleanStmt] = {}
+        self._collect_scope_nodes(self.parsed.body)
+        self.clean_stack: List[CleanScopeInfo] = []
+        self.ctrl_stack: List[dict] = []
+        self.ctrl_ids: Dict[int, int] = {}
+        self.break_needed: Set[int] = set()
+        self.continue_needed: Set[int] = set()
+        self.suppress_comments = False
+        self.suppress_line = False
+        self.inline_source = self._make_inline_source()
+
+    def _collect_scope_nodes(self, stmt: object) -> None:
+        if isinstance(stmt, ScopeCleanStmt):
+            self.scope_nodes[stmt.scope.id] = stmt
+            self._collect_scope_nodes(stmt.body)
+            self._collect_scope_nodes(stmt.clean_body)
+        elif isinstance(stmt, Block):
+            for child in stmt.stmts:
+                self._collect_scope_nodes(child)
+        elif isinstance(stmt, IfStmt):
+            self._collect_scope_nodes(stmt.then_stmt)
+            if stmt.else_stmt is not None:
+                self._collect_scope_nodes(stmt.else_stmt)
+        elif isinstance(stmt, (WhileStmt, DoWhileStmt)):
+            self._collect_scope_nodes(stmt.body)
+        elif isinstance(stmt, ForStmt):
+            self._collect_scope_nodes(stmt.body)
+        elif isinstance(stmt, SwitchStmt):
+            self._collect_scope_nodes(stmt.body)
+        elif isinstance(stmt, LabeledStmt):
+            self._collect_scope_nodes(stmt.stmt)
+
+    def _make_inline_source(self) -> str:
+        """用于内联 clean 副本的源码：抹掉函数体内注释，避免副本重复复制注释。"""
+
+        chars = list(self.source)
+        n = len(chars)
+        for c in self.comments:
+            for k in range(max(0, c.start), min(n, c.end)):
+                if chars[k] not in "\r\n":
+                    chars[k] = " "
+        return "".join(chars)
 
     # -- 基础渲染 ----------------------------------------------------------
     def _ind(self, level: int) -> str:
@@ -5107,7 +5916,8 @@ class _FunctionEmitter:
     def render(self, toks: Sequence[Token]) -> str:
         if not toks:
             return ""
-        if len(toks) > 1:
+        src = self.inline_source if self.suppress_comments else self.source
+        if len(toks) > 1 and not self.suppress_comments:
             self.rendered_spans.append((toks[0].start, toks[-1].end))
         parts: List[str] = []
         pos = toks[0].start
@@ -5115,10 +5925,10 @@ class _FunctionEmitter:
             var = self.resolve_map.get(t.start)
             if var is not None and var.is_frame:
                 self.priv_used = True
-                parts.append(self.source[pos:t.start])
+                parts.append(src[pos:t.start])
                 parts.append(f"{self.priv}->{var.name}")
                 pos = t.end
-        parts.append(self.source[pos:toks[-1].end])
+        parts.append(src[pos:toks[-1].end])
         return "".join(parts)
 
     def _emit_raw(self, line: str) -> None:
@@ -5135,6 +5945,8 @@ class _FunctionEmitter:
                 self._emit_raw(part)
 
     def _flush_comments_before(self, offset: int, indent: int) -> None:
+        if self.suppress_comments:
+            return
         while self.comment_cursor < len(self.comments):
             c = self.comments[self.comment_cursor]
             if c.start >= offset:
@@ -5150,7 +5962,7 @@ class _FunctionEmitter:
     def emit_stmt(self, stmt: object, indent: int) -> None:
         ind = self._ind(indent)
         first = _stmt_first_tok(stmt)
-        if first is not None:
+        if first is not None and not self.suppress_comments:
             self._flush_comments_before(first.start, indent)
         if isinstance(stmt, Block):
             self._emit_raw(ind + "{")
@@ -5158,7 +5970,7 @@ class _FunctionEmitter:
                 self.emit_stmt(child, indent + 1)
             self._emit_raw(ind + "}")
             return
-        if self.enable_line:
+        if self.enable_line and not self.suppress_line:
             tok = _stmt_first_tok(stmt)
             if tok is not None:
                 self._emit_raw(ind + self._line_directive(tok.line))
@@ -5189,48 +6001,82 @@ class _FunctionEmitter:
             self._emit_raw(ind + "}")
             return
         if isinstance(stmt, WhileStmt):
+            self._push_ctrl(stmt, "loop")
             self._emit_raw(ind + f"while ({self.render(stmt.cond_tokens)}) {{")
             self._emit_body_contents(stmt.body, indent + 1)
+            self._emit_continue_label(stmt, indent + 1)
             self._emit_raw(ind + "}")
+            self._pop_ctrl()
+            self._emit_break_label(stmt, indent)
             return
         if isinstance(stmt, DoWhileStmt):
+            self._push_ctrl(stmt, "loop")
             self._emit_raw(ind + "do {")
             self._emit_body_contents(stmt.body, indent + 1)
+            self._emit_continue_label(stmt, indent + 1)
             self._emit_raw(ind + f"}} while ({self.render(stmt.cond_tokens)});")
+            self._pop_ctrl()
+            self._emit_break_label(stmt, indent)
             return
         if isinstance(stmt, ForStmt):
+            self._push_ctrl(stmt, "loop")
             init_text = self._render_for_init(stmt.init)
             cond_text = self.render(stmt.cond_tokens) if stmt.cond_tokens else ""
             iter_text = self.render(stmt.iter_tokens) if stmt.iter_tokens else ""
             self._emit_raw(ind + f"for ({init_text}; {cond_text}; {iter_text}) {{")
             self._emit_body_contents(stmt.body, indent + 1)
+            self._emit_continue_label(stmt, indent + 1)
             self._emit_raw(ind + "}")
+            self._pop_ctrl()
+            self._emit_break_label(stmt, indent)
             return
         if isinstance(stmt, SwitchStmt):
+            self._push_ctrl(stmt, "switch")
             self._emit_raw(ind + f"switch ({self.render(stmt.expr_tokens)}) {{")
             self._emit_body_contents(stmt.body, indent + 1)
             self._emit_raw(ind + "}")
+            self._pop_ctrl()
+            self._emit_break_label(stmt, indent)
+            return
+        if isinstance(stmt, ScopeCleanStmt):
+            self._emit_scope_clean(stmt, indent)
             return
         if isinstance(stmt, LabeledStmt):
             self._emit_labeled(stmt, indent)
             return
         if isinstance(stmt, BreakStmt):
-            self._emit_raw(ind + "break;")
+            self._emit_break_continue("break", indent)
             return
         if isinstance(stmt, ContinueStmt):
-            self._emit_raw(ind + "continue;")
+            self._emit_break_continue("continue", indent)
             return
         if isinstance(stmt, GotoStmt):
-            self._emit_raw(ind + f"goto {stmt.label_tok.text};")
+            name = stmt.label_tok.text
+            target_ids = list(self.fp.label_scope_stack.get(name, ()))
+            cur_ids = [s.id for s in self.clean_stack]
+            if target_ids != cur_ids[:len(target_ids)]:
+                raise RuntimeError(
+                    f"内部错误：goto {name!r} 的目标 clean 作用域栈不是当前前缀（parser 应已报 E3014）"
+                )
+            depth = len(target_ids)
+            if depth < len(self.clean_stack):
+                for scope in reversed(self.clean_stack[depth:]):
+                    self._emit_inline_clean(scope, indent)
+                self._emit_raw(
+                    ind + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
+                )
+            self._emit_raw(ind + f"goto {name};")
             return
         if isinstance(stmt, ReturnStmt):
-            if self.header.is_void_return:
-                self._emit_raw(ind + f"goto {self.end_label};")
-            else:
+            if not self.header.is_void_return:
                 expr_text = self.render(stmt.expr_tokens) if stmt.expr_tokens else ""
                 self.priv_used = True
                 self._emit_raw(ind + f"{self.priv}->{CORETVAL_NAME} = {expr_text};")
-                self._emit_raw(ind + f"goto {self.end_label};")
+            if self.clean_stack:
+                for scope in reversed(self.clean_stack):
+                    self._emit_inline_clean(scope, indent)
+                self._emit_raw(ind + f"{self.co}->{CLEAN_FIELD} = 0;")
+            self._emit_raw(ind + f"goto {self.end_label};")
             return
         raise RuntimeError(f"内部错误：无法生成语句 {type(stmt).__name__}")
 
@@ -5240,6 +6086,197 @@ class _FunctionEmitter:
                 self.emit_stmt(child, indent)
         else:
             self.emit_stmt(body, indent)
+
+    # -- clean scope 控制流辅助（task-16） ----------------------------------
+    def _push_ctrl(self, node: object, kind: str) -> dict:
+        seq = self.ctrl_ids.get(id(node))
+        entry = {
+            "node": node,
+            "kind": kind,
+            "depth": len(self.clean_stack),
+            "seq": seq,
+            "break_label": f"_ctxgen_break_{self.name}_{seq}" if seq is not None else None,
+            "continue_label": (
+                f"_ctxgen_continue_{self.name}_{seq}" if seq is not None else None
+            ),
+        }
+        self.ctrl_stack.append(entry)
+        return entry
+
+    def _pop_ctrl(self) -> None:
+        if self.ctrl_stack:
+            self.ctrl_stack.pop()
+
+    def _emit_break_label(self, node: object, indent: int) -> None:
+        seq = self.ctrl_ids.get(id(node))
+        if seq is not None and id(node) in self.break_needed:
+            self._emit_raw(self._ind(indent) + f"_ctxgen_break_{self.name}_{seq}: ;")
+
+    def _emit_continue_label(self, node: object, indent: int) -> None:
+        seq = self.ctrl_ids.get(id(node))
+        if seq is not None and id(node) in self.continue_needed:
+            self._emit_raw(self._ind(indent) + f"_ctxgen_continue_{self.name}_{seq}: ;")
+
+    def _emit_break_continue(self, kind: str, indent: int) -> None:
+        target: Optional[dict] = None
+        for entry in reversed(self.ctrl_stack):
+            if kind == "break" or entry["kind"] == "loop":
+                target = entry
+                break
+        if target is None:
+            self._emit_raw(self._ind(indent) + kind + ";")
+            return
+        depth = target["depth"]
+        exited = len(self.clean_stack) - depth
+        if exited <= 0:
+            # 目标循环/switch 位于当前最内层 scope 内（比 _scope 的 do-while 更近），
+            # 或当前不在 scope 内：字面 break/continue 绑定正确。
+            self._emit_raw(self._ind(indent) + kind + ";")
+            return
+        for scope in reversed(self.clean_stack[depth:]):
+            self._emit_inline_clean(scope, indent)
+        self._emit_raw(
+            self._ind(indent) + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
+        )
+        label = target["break_label"] if kind == "break" else target["continue_label"]
+        if label is None:
+            raise RuntimeError("内部错误：跨 scope 的 break/continue 缺少生成目标标签")
+        self._emit_raw(self._ind(indent) + f"goto {label};")
+
+    def _emit_clean_body(self, scope: CleanScopeInfo, indent: int) -> None:
+        saved_ctrl = self.ctrl_stack
+        self.ctrl_stack = []
+        try:
+            self._emit_clean_stmts(scope, indent)
+        finally:
+            self.ctrl_stack = saved_ctrl
+
+    def _emit_clean_stmts(self, scope: CleanScopeInfo, indent: int) -> None:
+        node = self.scope_nodes.get(scope.id)
+        if node is None:
+            raise RuntimeError(f"内部错误：找不到 clean scope id={scope.id} 的 AST")
+        for child in node.clean_body.stmts:
+            self.emit_stmt(child, indent)
+
+    def _active_clean_id(self, depth: int) -> int:
+        """目标层级仍活动、且参与取消状态机的最近 has_suspend scope id（无则 0）。"""
+
+        for scope in reversed(self.clean_stack[:depth]):
+            if scope.has_suspend:
+                return scope.id
+        return 0
+
+    def _emit_inline_clean(self, scope: CleanScopeInfo, indent: int) -> None:
+        """内联清理副本：独立块、仅 clean 体语句、抑制注释/flush/#line。"""
+
+        ind = self._ind(indent)
+        self._emit_raw(ind + "{")
+        saved_comments = self.suppress_comments
+        saved_line = self.suppress_line
+        self.suppress_comments = True
+        self.suppress_line = True
+        try:
+            self._emit_clean_stmts(scope, indent + 1)
+        finally:
+            self.suppress_comments = saved_comments
+            self.suppress_line = saved_line
+        self._emit_raw(ind + "}")
+
+    def _precompute_control_labels(self) -> None:
+        """预扫描 AST：为循环/switch 分配稳定序号，确定哪些 break/continue 生成目标标签。
+
+        只有跨出至少一层 `_scope` 的 break/continue 才需要 goto 目标标签（字面 break/
+        continue 会被 `_scope` 展开的 do-while 捕获）。标签按目标 loop/switch 共用；
+        不在任何跨层跳转中使用的标签不输出（避免 -Wunused-label）。
+        """
+
+        self.ctrl_ids = {}
+        self.break_needed = set()
+        self.continue_needed = set()
+        counter = [0]
+
+        def new_ctrl(node: object, kind: str, depth: int) -> dict:
+            counter[0] += 1
+            seq = counter[0]
+            self.ctrl_ids[id(node)] = seq
+            return {"node": node, "kind": kind, "depth": depth, "seq": seq}
+
+        def visit(stmt: object, depth: int, ctrl: List[dict]) -> None:
+            if isinstance(stmt, Block):
+                for child in stmt.stmts:
+                    visit(child, depth, ctrl)
+            elif isinstance(stmt, ScopeCleanStmt):
+                visit(stmt.body, depth + 1, ctrl)
+                # clean 内 break/continue 只能指向 clean 自己的 loop/switch；用独立控制栈
+                visit(stmt.clean_body, depth + 1, [])
+            elif isinstance(stmt, IfStmt):
+                visit(stmt.then_stmt, depth, ctrl)
+                if stmt.else_stmt is not None:
+                    visit(stmt.else_stmt, depth, ctrl)
+            elif isinstance(stmt, (WhileStmt, DoWhileStmt, ForStmt)):
+                entry = new_ctrl(stmt, "loop", depth)
+                visit(stmt.body, depth, ctrl + [entry])
+            elif isinstance(stmt, SwitchStmt):
+                entry = new_ctrl(stmt, "switch", depth)
+                visit(stmt.body, depth, ctrl + [entry])
+            elif isinstance(stmt, LabeledStmt):
+                visit(stmt.stmt, depth, ctrl)
+            elif isinstance(stmt, BreakStmt):
+                target = None
+                for entry in reversed(ctrl):
+                    target = entry
+                    break
+                if target is not None and depth > target["depth"]:
+                    self.break_needed.add(id(target["node"]))
+            elif isinstance(stmt, ContinueStmt):
+                target = None
+                for entry in reversed(ctrl):
+                    if entry["kind"] == "loop":
+                        target = entry
+                        break
+                if target is not None and depth > target["depth"]:
+                    self.continue_needed.add(id(target["node"]))
+
+        visit(self.parsed.body, 0, [])
+
+    def _emit_scope_clean(self, stmt: ScopeCleanStmt, indent: int) -> None:
+        ind = self._ind(indent)
+        scope = stmt.scope
+        self.clean_stack.append(scope)
+        try:
+            self._emit_raw(ind + "_scope {")
+            if scope.has_suspend:
+                self._emit_raw(ind + f"    {self.co}->{CLEAN_FIELD} = {scope.id};")
+            for child in stmt.body.stmts:
+                self.emit_stmt(child, indent + 1)
+            if not self.suppress_comments:
+                self._flush_comments_before(stmt.clean_body.lbrace.start, indent)
+            self._emit_raw(ind + "} _clean {")
+            if scope.has_suspend:
+                self._emit_raw(ind + f"    {scope.label}: ;")
+            self._emit_clean_body(scope, indent + 1)
+            if not self.suppress_comments:
+                self._flush_comments_before(stmt.clean_body.rbrace.start + 1, indent + 1)
+            if scope.has_suspend:
+                if scope.parent_id:
+                    parent = self.scope_by_id[scope.parent_id]
+                    self._emit_raw(
+                        ind
+                        + f"    if({self.co}->{CLEAN_FIELD} & 0x8000) goto {parent.label}; "
+                        + f"else {self.co}->{CLEAN_FIELD} = {parent.id};"
+                    )
+                else:
+                    self._emit_raw(ind + f"    if({self.co}->{CLEAN_FIELD} & 0x8000){{")
+                    self._emit_raw(ind + f"        {self.co}->{CLEAN_FIELD} = 0x8000;")
+                    self._emit_raw(ind + "        return 0;")
+                    self._emit_raw(ind + f"    }}else {self.co}->{CLEAN_FIELD} = 0;")
+            else:
+                # 无挂起 scope 不参与取消状态机：不写 ctx_clean_num、不生成 label/cancel 分支；
+                # 正常 fallthrough 后保持当前（外层最近 has_suspend scope 的）状态不变。
+                pass
+            self._emit_raw(ind + "}")
+        finally:
+            self.clean_stack.pop()
 
     def _emit_labeled(self, stmt: LabeledStmt, indent: int) -> None:
         ind = self._ind(indent)
@@ -5411,6 +6448,9 @@ class _FunctionEmitter:
             self._emit_raw(ind + custom_line)
             self._emit_raw(ind + "#endif")
 
+        # 先清除子协程 stale father 链（静态对象/no-free 场景必须在释放后仍安全；动态对象
+        # 在 free 之前清，避免写已释放内存），之后才 free 并清 co->son。
+        self._emit_raw(ind + f"if({self.co}->son != NULL) {self.co}->son->father = NULL;")
         if kind == "await":
             self._emit_raw(ind + f"#ifndef __ctx_customize_no_free_{callee}")
             self._emit_raw(ind + "// free 子协程对象")
@@ -5425,6 +6465,9 @@ class _FunctionEmitter:
         self.body_lines = []
         self.comment_cursor = 0
         self.priv_used = False
+        self.clean_stack = []
+        self.ctrl_stack = []
+        self._precompute_control_labels()
         if self.enable_line:
             self._emit_raw(self._line_directive(self.header.lbrace.line))
         for stmt in self.parsed.body.stmts:
@@ -5451,6 +6494,21 @@ class _FunctionEmitter:
         # `_ctxgen_priv` 文本不能充当使用（否则自检会报缺少 (void)）。
         if not self.priv_used:
             lines.append(f"    (void){self.priv};")
+        # clean 取消检查前缀：必须在任何用户代码与 step switch 之前（所有 async 函数）。
+        lines.append("")
+        cancellable_scopes = [s for s in self.clean_scopes if s.has_suspend]
+        if cancellable_scopes:
+            lines.append(f"    if({self.co}->{CLEAN_FIELD} & 0x8000){{")
+            lines.append(f"        switch({self.co}->{CLEAN_FIELD} & 0x7FFF){{")
+            for scope in cancellable_scopes:
+                lines.append(f"            case {scope.id}: goto {scope.label};")
+            lines.append("            default: return 0;")
+            lines.append("        }")
+            lines.append("    }")
+        else:
+            lines.append(f"    if({self.co}->{CLEAN_FIELD} & 0x8000){{")
+            lines.append("        return 0;")
+            lines.append("    }")
         if self.plan.suspension_count > 0:
             lines.append("")
             lines.append(f"    switch({self.co}->step){{")
@@ -5463,6 +6521,8 @@ class _FunctionEmitter:
         lines.extend(self.body_lines)
         if self.fp.has_user_return:
             lines.append(f"{self.end_label}: ;")
+        # callback 正常结束路径复位 clean 状态（避免已完成子任务在父恢复前被 destroy 误入旧 clean）。
+        lines.append(f"    {self.co}->{CLEAN_FIELD} = 0;")
         lines.append("    // co->step = 0; // 复位状态机")
         lines.append(f"    if({self.co}->father == NULL){{ // 没有父协程则自己 free 自己")
         lines.append(f"        ctx_mem_data_free({self.co}->prv_data);")
@@ -5534,6 +6594,7 @@ class _FunctionEmitter:
         lines.append("")
         lines.append("    // 运行/启动该任务")
         lines.append(f"    {self.co}->step = 0;")
+        lines.append(f"    {self.co}->{CLEAN_FIELD} = 0;")
         lines.append(f"    {self.co}->something = 0;")
         lines.append("    #if (ltx_cfg_CORE_NUM > 1)")
         lines.append(f"    {self.co}->flag_is_paused = 0;")
@@ -5638,6 +6699,19 @@ class _FunctionEmitter:
         if self.analysis.safe_locals:
             lines.append(" * ")
             lines.append(" * _var_local 安全留栈: " + ", ".join(self.analysis.safe_locals))
+        lines.append(" * ")
+        lines.append(" * 清理点: ")
+        if plan.clean_scopes:
+            for sc in plan.clean_scopes:
+                forced = ",".join(sc.forced_promoted) if sc.forced_promoted else "(none)"
+                lines.append(
+                    f" *       id={sc.id} path={sc.path} label={sc.label} "
+                    f"parent={sc.parent_id} line={sc.line} column={sc.column} "
+                    f"has_suspend={'true' if sc.has_suspend else 'false'} "
+                    f"forced_promoted={forced}"
+                )
+        else:
+            lines.append(" *       (无)")
         lines.append(" */")
         return "\n".join(lines) + "\n"
 
@@ -6033,6 +7107,59 @@ def _self_check(
             "E4001", "生成后自检失败：" + message, filename, 1, 1,
         )])
 
+    def find_seq(tokens: Sequence[Token], pat: Sequence[str], start: int = 0) -> int:
+        if not pat:
+            return start
+        for i in range(max(0, start), len(tokens) - len(pat) + 1):
+            ok = True
+            for k, want in enumerate(pat):
+                if tokens[i + k].text != want:
+                    ok = False
+                    break
+            if ok:
+                return i
+        return -1
+
+    def count_seq(tokens: Sequence[Token], pat: Sequence[str]) -> int:
+        count = 0
+        pos = 0
+        while True:
+            idx = find_seq(tokens, pat, pos)
+            if idx < 0:
+                return count
+            count += 1
+            pos = idx + 1
+
+    def function_body(tokens: Sequence[Token], fname: str) -> Optional[List[Token]]:
+        for idx, t in enumerate(tokens):
+            if t.kind != "IDENT" or t.text != fname:
+                continue
+            if idx + 1 >= len(tokens) or tokens[idx + 1].text != "(":
+                continue
+            j = idx + 2
+            depth = 0
+            while j < len(tokens):
+                if tokens[j].text == "(":
+                    depth += 1
+                elif tokens[j].text == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                j += 1
+            if j + 1 < len(tokens) and tokens[j + 1].text == "{":
+                depth = 1
+                k = j + 2
+                start = k
+                while k < len(tokens) and depth > 0:
+                    if tokens[k].text == "{":
+                        depth += 1
+                    elif tokens[k].text == "}":
+                        depth -= 1
+                    k += 1
+                if depth == 0:
+                    return list(tokens[start:k - 1])
+        return None
+
     try:
         coro_tokens = Lexer(coro_source, "<generated:" + header_basename + ">").tokenize()
         header_tokens = Lexer(header_source, "<generated-header:" + header_basename + ">").tokenize()
@@ -6219,6 +7346,175 @@ def _self_check(
             if end_defs != 0 or end_gotos != 0:
                 fail(f"{name}: 无用户 return 却输出了结束标签 {end_label}")
 
+        # -- clean/取消状态机自检（task-16） --------------------------------
+        clean_scopes = plan.clean_scopes
+        cancellable = [s for s in clean_scopes if s.has_suspend]
+        step_switch_idx = find_seq(
+            body, ["switch", "(", co_name, "->", "step", ")", "{"]
+        )
+        prologue_ok = False
+        if cancellable:
+            prefix = [
+                "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")", "{",
+                "switch", "(", co_name, "->", CLEAN_FIELD, "&", "0x7FFF", ")", "{",
+            ]
+            pidx = find_seq(body, prefix)
+            if pidx < 0:
+                fail(f"{name}: 缺少 clean 取消前缀（if(high) switch(ctx_clean_num & 0x7FFF)）")
+            else:
+                prologue_ok = True
+                if step_switch_idx >= 0 and pidx > step_switch_idx:
+                    fail(f"{name}: clean 取消前缀位于 step switch 之后")
+                k = pidx + len(prefix)
+                for sc in cancellable:
+                    want = ["case", str(sc.id), ":", "goto", sc.label, ";"]
+                    if find_seq(body, want, k) != k:
+                        fail(f"{name}: clean prologue case 映射缺少/错误: case {sc.id} -> {sc.label}")
+                    k += len(want)
+                tail = ["default", ":", "return", "0", ";", "}", "}"]
+                if find_seq(body, tail, k) != k:
+                    fail(f"{name}: clean prologue default/return 0/结尾顺序错误")
+                for sc in clean_scopes:
+                    if not sc.has_suspend and find_seq(
+                        body,
+                        ["case", str(sc.id), ":", "goto", sc.label, ";"],
+                        pidx,
+                    ) >= 0:
+                        fail(f"{name}: 非取消 scope id={sc.id} 不应出现在 clean prologue case 中")
+        else:
+            pat = [
+                "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")", "{",
+                "return", "0", ";", "}",
+            ]
+            pidx = find_seq(body, pat)
+            if pidx < 0:
+                fail(f"{name}: 缺少无挂起 scope 函数的 clean 取消前缀 if(high){{ return 0; }}")
+            else:
+                prologue_ok = True
+                if step_switch_idx >= 0 and pidx > step_switch_idx:
+                    fail(f"{name}: clean 取消前缀位于 step switch 之后")
+            if find_seq(
+                body, ["switch", "(", co_name, "->", CLEAN_FIELD, "&", "0x7FFF", ")"], 0
+            ) >= 0:
+                fail(f"{name}: 无可取消 scope 却生成了 clean prologue switch")
+
+        scope_tok_count = sum(1 for t in body if t.kind == "IDENT" and t.text == "_scope")
+        clean_tok_count = sum(1 for t in body if t.kind == "IDENT" and t.text == "_clean")
+        if scope_tok_count != len(clean_scopes) or clean_tok_count != len(clean_scopes):
+            fail(
+                f"{name}: 生成 _scope/_clean 宏块数量与计划清理点数不一致"
+                f"（生成 {scope_tok_count}/{clean_tok_count}，计划 {len(clean_scopes)}）"
+            )
+
+        # 生成标签唯一性与引用闭合（step/end/clean/break/continue）
+        gen_label_defs: Dict[str, int] = {}
+        gen_label_refs: Set[str] = set()
+        for i, t in enumerate(body):
+            if t.kind != "IDENT" or not t.text.startswith("_ctxgen_"):
+                continue
+            nxt = at(i + 1)
+            prev = at(i - 1)
+            if nxt is not None and nxt.text == ":":
+                if t.text in gen_label_defs:
+                    fail(f"{name}: 生成标签 {t.text!r} 重复定义")
+                gen_label_defs[t.text] = i
+                if t.text.startswith("_ctxgen_label_") or t.text.startswith("_ctxgen_clean_") \
+                        or t.text.startswith("_ctxgen_break_") or t.text.startswith("_ctxgen_continue_") \
+                        or t.text == end_label:
+                    if at(i + 2) is None or at(i + 2).text != ";":
+                        fail(f"{name}: 生成标签 {t.text!r} 后缺少 ';'")
+            elif prev is not None and prev.text == "goto" and (
+                t.text.startswith("_ctxgen_label_")
+                or t.text.startswith("_ctxgen_clean_")
+                or t.text.startswith("_ctxgen_break_")
+                or t.text.startswith("_ctxgen_continue_")
+                or t.text == end_label
+            ):
+                gen_label_refs.add(t.text)
+            elif t.text.startswith("_ctxgen_label_") or t.text.startswith("_ctxgen_clean_") \
+                    or t.text.startswith("_ctxgen_break_") or t.text.startswith("_ctxgen_continue_"):
+                fail(f"{name}: 生成标签 {t.text!r} 出现在非标签/非 goto 位置")
+        for lab in sorted(gen_label_defs):
+            if lab.startswith("_ctxgen_break_") or lab.startswith("_ctxgen_continue_"):
+                if lab not in gen_label_refs:
+                    fail(f"{name}: 生成的 break/continue 目标标签 {lab!r} 未被引用")
+        for lab in sorted(gen_label_refs):
+            if lab.startswith("_ctxgen_break_") or lab.startswith("_ctxgen_continue_"):
+                if lab not in gen_label_defs:
+                    fail(f"{name}: goto 引用了未定义的生成目标标签 {lab!r}")
+
+        for sc in clean_scopes:
+            assign_pat = ["_scope", "{", co_name, "->", CLEAN_FIELD, "=", str(sc.id), ";"]
+            label_pat = ["_clean", "{", sc.label, ":", ";"]
+            if sc.has_suspend:
+                if count_seq(body, assign_pat) != 1:
+                    fail(f"{name}: has_suspend scope id={sc.id} 的 ctx_clean_num=id 赋值缺失或重复")
+                if count_seq(body, label_pat) != 1:
+                    fail(f"{name}: clean label {sc.label} 未在正常 _clean 块起始定义")
+                for i, t in enumerate(body):
+                    if t.text != sc.label:
+                        continue
+                    if at(i + 1) is not None and at(i + 1).text == ":":
+                        continue
+                    if at(i - 1) is not None and at(i - 1).text == "goto":
+                        continue
+                    fail(f"{name}: clean 标签 {sc.label} 出现在非标签/非 goto 位置")
+                if sc.parent_id:
+                    parent = next((x for x in clean_scopes if x.id == sc.parent_id), None)
+                    if parent is None or not parent.has_suspend:
+                        fail(f"{name}: clean scope {sc.id} 的父 scope {sc.parent_id} 不是可取消 scope")
+                    sibling_count = sum(
+                        1 for x in cancellable
+                        if x.parent_id == sc.parent_id
+                    )
+                    end_pat = [
+                        "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")",
+                        "goto", parent.label, ";", "else",
+                        co_name, "->", CLEAN_FIELD, "=", str(parent.id), ";",
+                    ]
+                    if count_seq(body, end_pat) != sibling_count:
+                        fail(f"{name}: 嵌套 clean scope {sc.id} 的 high-bit->父 label/else 恢复父 id 结尾错误")
+                else:
+                    top_count = sum(1 for x in cancellable if x.parent_id == 0)
+                    end_pat = [
+                        "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")", "{",
+                        co_name, "->", CLEAN_FIELD, "=", "0x8000", ";",
+                        "return", "0", ";", "}", "else",
+                        co_name, "->", CLEAN_FIELD, "=", "0", ";",
+                    ]
+                    if count_seq(body, end_pat) != top_count:
+                        fail(f"{name}: 顶层 clean scope {sc.id} 的 high-bit 置 0x8000/return 0/else 复位 0 结尾错误")
+            else:
+                if count_seq(body, assign_pat) != 0:
+                    fail(f"{name}: 无挂起 scope id={sc.id} 不应写 ctx_clean_num 状态")
+                if any(
+                    t.text == sc.label and at(i + 1) is not None and at(i + 1).text == ":"
+                    for i, t in enumerate(body)
+                ):
+                    fail(f"{name}: 无挂起 scope id={sc.id} 不应生成 clean label")
+                if find_seq(body, ["case", str(sc.id), ":", "goto", sc.label, ";"], 0) >= 0:
+                    fail(f"{name}: 无挂起 scope id={sc.id} 不应生成 prologue case")
+
+        # wrapper 初始 ctx_clean_num = 0
+        wrapper_body = function_body(coro_tokens, f"_co_{name}")
+        if wrapper_body is None:
+            fail(f"{name}: 找不到 _co_{name} 的 wrapper 定义")
+        elif find_seq(
+            wrapper_body, [co_name, "->", CLEAN_FIELD, "=", "0", ";"]
+        ) < 0:
+            fail(f"{name}: wrapper 缺少 {co_name}->{CLEAN_FIELD} = 0 初始化")
+        # callback 正常结束路径复位 ctx_clean_num = 0（位于 end 标签后、father 收尾前）
+        footer_idx = find_seq(
+            body, ["if", "(", co_name, "->", "father", "==", "NULL", ")", "{"]
+        )
+        reset_pat = [co_name, "->", CLEAN_FIELD, "=", "0", ";"]
+        if footer_idx < 0:
+            fail(f"{name}: callback 缺少正常结束 father 收尾段")
+        elif footer_idx < len(reset_pat) or [
+            t.text for t in body[footer_idx - len(reset_pat):footer_idx]
+        ] != reset_pat:
+            fail(f"{name}: callback 正常结束前缺少 ctx_clean_num = 0 复位")
+
         # --line：每个 callback 至少一条 #line
         if enable_line:
             has_line = any(
@@ -6365,6 +7661,14 @@ class _CoTranslator:
                         "E3006",
                         f"预处理指令/宏定义中出现异步关键字 {bad[0]!r}；不支持宏展开，"
                         "请把 _async/_await/_await_static/_yield 从宏定义/指令中移除",
+                        tok,
+                    )
+                clean_bad = [w for w in ids if w in CLEAN_KEYWORDS]
+                if clean_bad:
+                    raise self._err(
+                        "E3006",
+                        f"预处理指令/宏中出现 clean 关键字 {clean_bad[0]!r}（_scope/_clean）；"
+                        "不支持在宏中隐藏清理关键字，请直接书写 _scope { ... } _clean { ... }",
                         tok,
                     )
                 kw = pp_directive_keyword(tok.text)
@@ -6719,6 +8023,20 @@ class _CoTranslator:
 
         diags: List[Diagnostic] = []
         seen: Set[Tuple[str, int]] = set()
+        # clean 模板字段/保留关键字的宏体引用：`#define MY_CLEAN ctx_clean_num` 这类别名
+        # 会使用户宏展开触碰生成 clean 状态字段，保守 E3008（_scope/_clean 已在 PP 扫描
+        # 阶段按 E3006 拒绝）。
+        clean_template_names = {"ctx_clean_num", "_scope", "_clean"}
+        for d in self.macro_defs:
+            nonparam = d.body_idents - set(d.params_all())
+            hits = sorted(nonparam & clean_template_names)
+            if hits:
+                diags.append(Diagnostic(
+                    "E3008",
+                    f"源文件宏 {d.name!r} 的替换体引用了 clean 模板标识符 {hits[0]!r}；"
+                    "宏展开会触碰生成代码的 clean 状态字段/保留关键字，请重命名宏或移除该引用",
+                    self.filename, d.token.line, d.token.column,
+                ))
         for name in sorted(TEMPLATE_MACRO_SENSITIVE):
             events = self.macro_events.get(name)
             if not events:
@@ -6814,10 +8132,6 @@ class _CoTranslator:
         diags: List[Diagnostic] = []
         seen: Set[Tuple[str, str, str, int]] = set()
         for pf, analysis in analyses:
-            frame_names: Set[str] = {p.declarator.name for p in pf.header.params}
-            frame_names |= {v.name for v in analysis.promoted_vars}
-            if not frame_names:
-                continue
             body_tokens = [
                 t for t in self.tokens[pf.start_index:pf.end_index + 1]
                 if pf.header.lbrace.start < t.start < pf.header.rbrace.start
@@ -6825,12 +8139,25 @@ class _CoTranslator:
             if not body_tokens:
                 continue
 
-            # P0-2：直接使用的宏 + 经宏链可达的活动定义，其自由标识符不得命中帧名
+            # P0-2：直接使用的宏 + 经宏链可达的活动定义，其自由标识符不得命中
+            # **使用点词法可见**的 auto 局部/参数（不能只看已 promoted 的变量：宏体
+            # 引用不会被普通 token 活跃性/地址分析看到，否则会形成“未提升→不检查→
+            # 也不提升”的鸡生蛋缺口；块已结束的局部不误报，宏此时应绑定全局）。
             direct_uses = [
                 t for t in body_tokens
                 if t.kind == "IDENT" and t.text in macro_names
             ]
             for use_tok in direct_uses:
+                visible_vars: Dict[str, VarInfo] = {
+                    p.name: p for p in pf.parser.params
+                }
+                for var in pf.parser.locals_order:
+                    if var.storage != "auto":
+                        continue
+                    if var.scope_start <= use_tok.start < var.scope_end:
+                        visible_vars[var.name] = var
+                if not visible_vars:
+                    continue
                 queue: List[Tuple[str, int, Token]] = [(use_tok.text, use_tok.start, use_tok)]
                 visited: Set[str] = set()
                 while queue:
@@ -6841,18 +8168,33 @@ class _CoTranslator:
                     d = self._active_macro_def(mname, asof)
                     if d is None:
                         continue
-                    hit = d.free_idents & frame_names
+                    hit = d.free_idents & set(visible_vars)
                     for var in sorted(hit):
+                        vinfo = visible_vars.get(var)
+                        if vinfo is not None and vinfo.marker == "_var_local":
+                            key = ("free-varlocal", d.name, var, origin.line)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            diags.append(Diagnostic(
+                                "E3007",
+                                f"_var_local {var!r} 被源文件宏 {d.name!r} 的替换体自由引用"
+                                f"（宏在 async 函数第 {origin.line} 行被使用，宏定义在第 {d.token.line} 行）；"
+                                f"宏体不会随 _var_local 留栈改写更新，展开后可能绑定同名全局/跨挂起失效。"
+                                f"请把该局部作为宏实参传入、展开宏，或改用 _var_frame/普通自动变量",
+                                self.filename, vinfo.token.line, vinfo.token.column,
+                            ))
+                            continue
                         key = ("free", d.name, var, origin.line)
                         if key in seen:
                             continue
                         seen.add(key)
                         diags.append(Diagnostic(
                             "E3006",
-                            f"源文件宏 {d.name!r} 的替换体自由引用了将移入协程帧的局部/参数 {var!r}"
-                            f"（宏在 async 函数第 {origin.line} 行被使用）；宏体不会随变量提升/改写更新，"
-                            f"展开后可能绑定到同名全局或编译失败。请把局部变量作为宏实参传入"
-                            f"（例如将宏改为带参并传 {var}）或展开宏",
+                            f"源文件宏 {d.name!r} 的替换体自由引用了使用点可见的局部/参数 {var!r}"
+                            f"（宏在 async 函数第 {origin.line} 行被使用）；翻译器看不到宏体内的变量使用，"
+                            f"无法保证提升/改写一致，展开后可能绑定同名全局或跨挂起失效/编译失败。"
+                            f"请把局部变量作为宏实参传入（例如将宏改为带参并传 {var}）或展开宏",
                             self.filename, d.token.line, d.token.column,
                         ))
                     pset = set(d.params_all())
@@ -7328,7 +8670,8 @@ class _CoTranslator:
             raise _make_error(
                 self.filename,
                 "E4001",
-                f"内部生成错误（未写出任何文件）: {type(exc).__name__}: {exc}",
+                f"内部生成错误（未写出正常输出；失败毒化可能已/将写入 #error 输出）: "
+                f"{type(exc).__name__}: {exc}",
                 line=1, column=1,
             )
 
@@ -7357,12 +8700,25 @@ def translate_file(
     enable_line: bool = False,
     check: bool = False,
 ) -> TranslationResult:
-    """读取单个文件、翻译；`check=False` 时原子写入输出/清理陈旧输出。"""
+    """读取单个文件、翻译；`check=False` 时原子写入输出/清理陈旧输出。
+
+    翻译阶段失败（E2xxx/E3xxx/E4xxx）且 `check=False` 时，在抛出原始 TranslationError 之前
+    把 `.coro` 与 `.coro.h` 原子替换为毒化 `#error` 输出；读取/解码/输出冲突错误不毒化；
+    `check=True` 全程只读（不写、不删、不毒化）。毒化写入失败时抛 TranslationError
+    （原始诊断在前、E1001 在后），且事务回滚。
+    """
 
     path = Path(input_path)
     check_output_conflicts([path])
     text = _read_text_file(path, what="源文件")
-    result = translate_source(text, str(path), enable_line=enable_line)
+    try:
+        result = translate_source(text, str(path), enable_line=enable_line)
+    except TranslationError as exc:
+        if check or not _should_poison_diagnostics(exc.diagnostics):
+            raise
+        # 失败毒化与成功输出共用同一原子事务实现（此处仅毒化项）；写入失败会带原始诊断+E1001。
+        commit_results([], check=False, poisoned=[(path, list(exc.diagnostics))])
+        raise
     if not check:
         commit_results([_FileTranslation(path, result)], check=False)
     return result
@@ -7408,6 +8764,18 @@ def _format_explain(result: TranslationResult) -> str:
                     )
         else:
             lines.append("  (none)")
+        lines.append("clean_scopes:")
+        if plan.clean_scopes:
+            for sc in plan.clean_scopes:
+                forced = ",".join(sc.forced_promoted) if sc.forced_promoted else "(none)"
+                lines.append(
+                    f"  - id={sc.id} path={sc.path} label={sc.label} parent={sc.parent_id} "
+                    f"line={sc.line} column={sc.column} "
+                    f"has_suspend={'true' if sc.has_suspend else 'false'} "
+                    f"forced_promoted={forced}"
+                )
+        else:
+            lines.append("  (none)")
         lines.append(
             "used_conservative_analysis: " + ("true" if plan.used_conservative_analysis else "false")
         )
@@ -7444,6 +8812,8 @@ def _emit_success(
     *,
     args,
     list_mode: bool,
+    failed: int = 0,
+    poisoned: int = 0,
 ) -> None:
     if args.explain:
         _emit_explain(translations)
@@ -7451,6 +8821,9 @@ def _emit_success(
         return
     if not list_mode:
         if not translations:
+            return
+        if failed:
+            # 单文件翻译失败：stdout 保持为空（毒化已写入；诊断在 stderr）。
             return
         item = translations[0]
         if args.check:
@@ -7474,15 +8847,27 @@ def _emit_success(
     generated = sum(1 for item in translations if item.result.generated)
     no_async = len(translations) - generated
     if args.check:
-        print(
-            f"Checked: {len(translations)} file(s), {generated} with _async, "
-            f"{no_async} without _async"
-        )
+        if failed:
+            print(
+                f"Checked: {len(translations) + failed} file(s), "
+                f"{len(translations)} ok, {failed} failed (read-only; no files written)"
+            )
+        else:
+            print(
+                f"Checked: {len(translations)} file(s), {generated} with _async, "
+                f"{no_async} without _async"
+            )
     else:
-        print(
-            f"Summary: {len(translations)} file(s), {generated} generated, "
-            f"{no_async} no async, 0 failed"
-        )
+        if failed:
+            print(
+                f"Summary: {len(translations) + failed} file(s), {generated} generated, "
+                f"{no_async} no async, {failed} failed, {poisoned} poisoned"
+            )
+        else:
+            print(
+                f"Summary: {len(translations)} file(s), {generated} generated, "
+                f"{no_async} no async, 0 failed"
+            )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -7523,6 +8908,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     source_cache: Dict[str, str] = {}
     translations: List[_FileTranslation] = []
     errors: List[Diagnostic] = []
+    poisoned: List[Tuple[Path, Sequence[Diagnostic]]] = []
+    failed_sources: List[Path] = []
+    nonpoison_failure = False
     list_path: Optional[Path] = None
     try:
         if list_mode:
@@ -7548,18 +8936,46 @@ def main(argv: Optional[List[str]] = None) -> int:
             source_cache[str(src)] = text
             source_cache[os.path.abspath(str(src))] = text
 
-        if not errors:
-            for src in sources:
-                text = source_cache[str(src)]
-                try:
-                    result = translate_source(text, str(src), enable_line=args.line)
-                except TranslationError as exc:
-                    errors.extend(exc.diagnostics)
-                    continue
-                translations.append(_FileTranslation(src, result))
-
+        # 读取/解码阶段失败：保持旧行为，不写任何输出、也不毒化（--check 同样只读）。
         if errors:
             _print_diagnostics(errors, source_cache)
+            return 1
+
+        for src in sources:
+            text = source_cache[str(src)]
+            try:
+                result = translate_source(text, str(src), enable_line=args.line)
+            except TranslationError as exc:
+                errors.extend(exc.diagnostics)
+                failed_sources.append(src)
+                if _should_poison_diagnostics(exc.diagnostics):
+                    poisoned.append((src, list(exc.diagnostics)))
+                else:
+                    nonpoison_failure = True
+                continue
+            translations.append(_FileTranslation(src, result))
+
+        if errors:
+            # --check 失败：不写、不删、不毒化，stdout 不打印 Generated/摘要。
+            if args.check:
+                _print_diagnostics(errors, source_cache)
+                return 1
+            if nonpoison_failure:
+                # 极少数 translate_source 抛 E1xxx 的情形：不毒化，也不提交任何成功项。
+                _print_diagnostics(errors, source_cache)
+                return 1
+            # 成功项（含无 async 的陈旧清理）与失败项毒化输出作为同一原子事务提交；
+            # 提交失败会抛 TranslationError（原始诊断 + E1001），由外层统一打印并 exit 1。
+            commit_results(translations, check=False, poisoned=poisoned)
+            _print_diagnostics(errors, source_cache)
+            if list_mode:
+                _emit_success(
+                    translations,
+                    args=args,
+                    list_mode=True,
+                    failed=len(failed_sources),
+                    poisoned=len(poisoned),
+                )
             return 1
 
         commit_results(translations, check=args.check)

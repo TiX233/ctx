@@ -18,10 +18,17 @@
  * 
  * 挂起点: 
  *       step 1: await ctx_wait_events @ line 22 receiver=events_get
+ * 
+ * 清理点: 
+ *       (无)
  */
 
 uint8_t _cocb_task_wait_events(struct coro_stu *co) {
     struct _coval_task_wait_events *_ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
+
+    if(co->ctx_clean_num & 0x8000){
+        return 0;
+    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_task_wait_events_1;
@@ -38,6 +45,7 @@ _ctxgen_label_task_wait_events_1: ;
     #else
     uint32_t events_get = __ctx_customize_retval_ctx_wait_events(co);
     #endif
+    if(co->son != NULL) co->son->father = NULL;
     #ifndef __ctx_customize_no_free_ctx_wait_events
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -59,6 +67,7 @@ _ctxgen_label_task_wait_events_1: ;
             printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
         }
     }
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -106,6 +115,7 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;
@@ -152,11 +162,18 @@ struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *
  * 挂起点: 
  *       step 1: await delay_ticks @ line 40 receiver=(无接收者)
  *       step 2: await delay_ticks @ line 45 receiver=(无接收者)
+ * 
+ * 清理点: 
+ *       (无)
  */
 
 uint8_t _cocb_task_events_publisher(struct coro_stu *co) {
     struct _coval_task_events_publisher *_ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
     (void)_ctxgen_priv;
+
+    if(co->ctx_clean_num & 0x8000){
+        return 0;
+    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_task_events_publisher_1;
@@ -172,6 +189,7 @@ _ctxgen_label_task_events_publisher_1: ;
     #ifdef __ctx_customize_retval_delay_ticks
     (void)__ctx_customize_retval_delay_ticks(co);
     #endif
+    if(co->son != NULL) co->son->father = NULL;
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -190,6 +208,7 @@ _ctxgen_label_task_events_publisher_2: ;
     #ifdef __ctx_customize_retval_delay_ticks
     (void)__ctx_customize_retval_delay_ticks(co);
     #endif
+    if(co->son != NULL) co->son->father = NULL;
     #ifndef __ctx_customize_no_free_delay_ticks
     // free 子协程对象
     ctx_mem_data_free(co->son->prv_data);
@@ -199,6 +218,7 @@ _ctxgen_label_task_events_publisher_2: ;
     /* END: 检测到 _await 关键字，替换 */
     printf("    publish 0b0110\n");
     ctx_Events_publish(&events_test, 0x0006);
+    co->ctx_clean_num = 0;
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -244,6 +264,7 @@ struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;

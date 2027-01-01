@@ -197,6 +197,7 @@ void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co)
     // }
 
     // co->step = 0;
+    // co->ctx_clean_num = 0;
     co->callback = callback;
 
     co->topic_wait_for = NULL;
@@ -341,38 +342,61 @@ void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
 
 // 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
 void ctx_coro_destroy(struct coro_stu *co){
-    if(co == NULL){
+    if(co == NULL || co->callback == NULL){
         return ;
     }
 
-    // 暂停
-    while(co->son != NULL){
-        co = co->son;
+    // 只沿有效的 parent<->son 链接遍历；已完成的静态子对象可能保留 stale father，
+    // 这时应把它视为独立根对象，不能走回已经结束/释放的父链。
+    struct coro_stu *leaf = co;
+    while(leaf->son != NULL && leaf->son->father == leaf){
+        leaf = leaf->son;
     }
-    ltx_Alarm_remove(&(co->alarm_next_run));
-    
-    if(co->topic_wait_for != NULL){
-        ltx_Topic_unsubscribe(&(co->subscriber_topic));
+    struct coro_stu *root = co;
+    while(root->father != NULL && root->father->son == root){
+        root = root->father;
+    }
+
+    // 先把整条链（包括已 READY、待恢复的父节点）从 ltx 的闹钟/话题队列中摘除，
+    // 否则释放后事件队列仍持有 topic 指针，调度器稍后会访问已释放内存。
+    for(struct coro_stu *node = leaf; ; node = node->father){
+        ltx_Alarm_remove(&(node->alarm_next_run));
+        if(node->topic_wait_for != NULL){
+            ltx_Topic_unsubscribe(&(node->subscriber_topic));
+            node->topic_wait_for = NULL;
+        }
+        if(node == root){
+            break;
+        }
     }
 
     // 逆序调用所有协程，同步执行
-    while(co->father != NULL){
-        // 调用清理块
-        co->ctx_clean_num |= 0x8000;
-        co->callback(co);
-
-        co = co->father;
-        // free 子协程对象
-        ctx_mem_data_free(co->son->prv_data);
-        ctx_mem_free(co->son);
+    for(struct coro_stu *node = leaf; ; ){
+        // 调用清理块（链上对象正常都由 wrapper 初始化过 callback；保留守卫避免
+        // 未启动/异常对象在析构时直接空指针调用）
+        if(node->callback != NULL){
+            node->ctx_clean_num |= 0x8000;
+            (void)node->callback(node);
+        }
+        if(node == root){
+            break;
+        }
+        struct coro_stu *parent = node->father;
+        // 释放前断开父子链接：静态对象不会被池释放，必须清掉悬空 son/father，
+        // 避免后续复用/二次 destroy 走到已释放对象。
+        parent->son = NULL;
+        node->father = NULL;
+        // free 子协程对象（静态对象由 ctx_mem_* 的池范围检查安全忽略）
+        ctx_mem_data_free(node->prv_data);
+        ctx_mem_free(node);
+        node = parent;
     }
-    // 调用清理块
-    co->ctx_clean_num |= 0x8000;
-    co->callback(co);
 
+    root->son = NULL;
+    root->father = NULL;
     // free 协程对象
-    ctx_mem_data_free(co->prv_data);
-    ctx_mem_free(co);
+    ctx_mem_data_free(root->prv_data);
+    ctx_mem_free(root);
 }
 
 #else

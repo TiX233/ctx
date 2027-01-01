@@ -25,7 +25,8 @@ enum rt_state {
     RT_STATE_TIMER_WAKE,     /* ctx_coro_wake(co, ticks > 0) */
     RT_STATE_TIMER_TOPIC,    /* waiting on topic with a timeout */
     RT_STATE_WAIT_TOPIC,     /* waiting on topic without a timeout */
-    RT_STATE_PAUSED
+    RT_STATE_PAUSED,
+    RT_STATE_DESTROYING      /* removed from scheduling, cleanup in progress */
 };
 
 struct rt_task {
@@ -159,6 +160,11 @@ static void rt_enqueue(struct coro_stu *co, struct rt_task *t)
     if (t->state == RT_STATE_READY) {
         return;
     }
+    if (t->state == RT_STATE_DESTROYING) {
+        /* A cleanup callback must not put a task being destroyed back into
+         * the scheduler queues. */
+        return;
+    }
     if (t->state == RT_STATE_RUNNING && co != g_current) {
         g_errors++;
         return;
@@ -184,6 +190,35 @@ static struct coro_stu *rt_pop(void)
     g_ready_head = (g_ready_head + 1u) % CTX_TEST_READY_CAPACITY;
     g_ready_count--;
     return co;
+}
+
+/* Physically remove every ready-queue entry for co, preserving FIFO order.
+ * Marking the task record alone would be unsafe: after its pool block is freed
+ * and reused, a stale pointer could match a new task and dispatch it twice. */
+static void rt_ready_remove(struct coro_stu *co)
+{
+    struct coro_stu *kept[CTX_TEST_READY_CAPACITY];
+    uint32_t i;
+    uint32_t kept_count = 0;
+
+    if (co == NULL || g_ready_count == 0) {
+        return;
+    }
+    for (i = 0; i < g_ready_count; i++) {
+        struct coro_stu *entry = g_ready[(g_ready_head + i) % CTX_TEST_READY_CAPACITY];
+        if (entry != co) {
+            kept[kept_count++] = entry;
+        }
+    }
+    if (kept_count == g_ready_count) {
+        return;
+    }
+    for (i = 0; i < kept_count; i++) {
+        g_ready[i] = kept[i];
+    }
+    g_ready_head = 0;
+    g_ready_tail = kept_count % CTX_TEST_READY_CAPACITY;
+    g_ready_count = kept_count;
 }
 
 /* Wake all timers that are due at the earliest pending deadline, advancing the
@@ -268,6 +303,27 @@ static int rt_is_dynamic_object(const struct coro_stu *co)
     return rt_obj_index(co, &index);
 }
 
+/* Invoke one cleanup callback from ctx_coro_destroy(). The stack poison runs in
+ * a separate frame (g_clobber_stack) just like the scheduler path, so reading a
+ * variable that was left on the dead callback stack can be detected. */
+static void rt_invoke_cleanup_callback(struct coro_stu *co)
+{
+    struct coro_stu *saved_current;
+    if (co->callback == NULL) {
+        /* Uninitialised/partially built object: there is no cleanup code to
+         * invoke. Do not count it as an error or as a callback step. */
+        return;
+    }
+    saved_current = g_current;
+    g_current = co;
+#if CTX_TEST_STACK_CLOBBER_BYTES > 0
+    g_clobber_stack();
+#endif
+    (void)co->callback(co);
+    g_steps++;
+    g_current = saved_current;
+}
+
 /* ------------------------------------------------------------------------- */
 /* ctx API                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -283,6 +339,7 @@ void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co)
     co->topic_wait_for = NULL;
     co->son = NULL;
     co->something = 0;
+    co->ctx_clean_num = 0;
 
     t = rt_get_or_create(co);
     if (t != NULL) {
@@ -299,6 +356,10 @@ void ctx_coro_wake(struct coro_stu *co, TickType_t ticks)
     }
     t = rt_get_or_create(co);
     if (t == NULL) {
+        return;
+    }
+    if (t->state == RT_STATE_DESTROYING) {
+        /* Destructors must not restart a task that is being torn down. */
         return;
     }
     rt_clear_wait(t);
@@ -350,6 +411,143 @@ void ctx_coro_resume(struct coro_stu *co, TickType_t ticks)
         leaf = leaf->son;
     }
     ctx_coro_wake(leaf, ticks);
+}
+
+/* Destroy a whole task chain. The passed pointer may be the root, a child, or
+ * an await_static object: production ctx_coro_destroy walks from the leaf up
+ * through every father, so the whole top-level chain is cleaned.
+ *
+ * Security hardening for stale links: a son/father link is followed only when
+ * the neighbour is a tracked coroutine AND the pointer is reciprocal
+ * (parent->son == child && child->father == parent). An invalid link makes the
+ * current node the end/root of the effective chain instead of dereferencing
+ * stale memory. Links are cleared before frames/objects are released.
+ *
+ * Known limitations (documented in header/docs):
+ *   - destroying the caller's own chain is not supported (it would free the
+ *     frame still executing); it is detected and counted in errors;
+ *   - the test runtime has no ltx subscriber-callback dispatch, so it cannot
+ *     reproduce "destroy another subscriber during the same topic callback";
+ *     destroying a peer waiter after a topic wakes tasks is supported. */
+void ctx_coro_destroy(struct coro_stu *co)
+{
+    struct coro_stu *chain[CTX_TEST_MAX_TASKS]; /* leaf -> root */
+    struct coro_stu *leaf;
+    struct coro_stu *node;
+    struct coro_stu *up;
+    uint32_t count = 0;
+    uint32_t i;
+    uint32_t traversed = 0;
+
+    if (co == NULL) {
+        return;
+    }
+    /* Unstarted/uninitialised static object (production ctx does the same):
+     * nothing was scheduled and there is no cleanup callback. Safe no-op
+     * without mutating its fields or task-table state. */
+    if (co->callback == NULL) {
+        return;
+    }
+
+    /* 1. Follow only reciprocal, tracked son links. An inconsistent or stale
+     *    link ends the effective chain at the current node. */
+    leaf = co;
+    while (leaf->son != NULL) {
+        struct coro_stu *child = leaf->son;
+        if (rt_find(child) == NULL || child->father != leaf) {
+            break;
+        }
+        leaf = child;
+        traversed++;
+        if (traversed >= CTX_TEST_MAX_TASKS) {
+            g_errors++;
+            return;
+        }
+    }
+
+    /* 2. Collect leaf -> root using only reciprocal, tracked father links; an
+     *    inconsistent/stale parent link makes the current node the root.
+     *    Cycles and destruction of the caller's own chain are rejected. */
+    node = leaf;
+    while (node != NULL) {
+        if (count >= CTX_TEST_MAX_TASKS) {
+            g_errors++;
+            return;
+        }
+        for (i = 0; i < count; i++) {
+            if (chain[i] == node) {
+                g_errors++;
+                return;
+            }
+        }
+        if (g_current != NULL && node == g_current) {
+            g_errors++;
+            return;
+        }
+        chain[count++] = node;
+        up = node->father;
+        if (up == NULL) {
+            break;
+        }
+        if (rt_find(up) == NULL || up->son != node) {
+            break; /* stale/inconsistent parent link: current node is root */
+        }
+        node = up;
+    }
+
+    /* Refuse re-entrant destruction of a chain already being torn down. */
+    for (i = 0; i < count; i++) {
+        struct rt_task *t = rt_find(chain[i]);
+        if (t != NULL && t->state == RT_STATE_DESTROYING) {
+            g_errors++;
+            return;
+        }
+    }
+
+    /* 3. Detach every node from ready queue, timer and topic waiting before any
+     *    cleanup callback runs. This includes static children and already
+     *    completed children that are still linked under their parent. */
+    for (i = 0; i < count; i++) {
+        struct rt_task *t;
+        rt_ready_remove(chain[i]);
+        t = rt_find(chain[i]);
+        if (t != NULL) {
+            rt_clear_wait(t);
+            t->state = RT_STATE_DESTROYING;
+        }
+        chain[i]->topic_wait_for = NULL;
+    }
+
+    /* 4. leaf -> root: clear the parent/child links, set high bit, run cleanup
+     *    callback, then release the child frame/object before invoking its
+     *    parent. Static/off-pool objects are not physically freed by ctx_mem_*;
+     *    rt_forget removes their task-table entry unconditionally. Root fields
+     *    are cleared last, after the root cleanup callback. */
+    for (i = 0; i < count; i++) {
+        node = chain[i];
+        if (i + 1u < count) {
+            struct coro_stu *parent = chain[i + 1u];
+            if (parent->son == node) {
+                parent->son = NULL;
+            }
+            node->father = NULL;
+            node->son = NULL;
+        }
+        node->ctx_clean_num = (uint16_t)(node->ctx_clean_num | 0x8000u);
+        rt_invoke_cleanup_callback(node);
+
+        if (i + 1u < count) {
+            ctx_mem_data_free(node->prv_data);
+            ctx_mem_free(node);
+            rt_forget(node);
+        } else {
+            node->son = NULL;
+            node->father = NULL;
+            ctx_mem_data_free(node->prv_data);
+            ctx_mem_free(node);
+            rt_forget(node);
+        }
+    }
 }
 
 void delay_ticks(TickType_t ticks)
@@ -594,6 +792,16 @@ void ctx_test_reset(void)
 TickType_t ctx_test_tick(void)
 {
     return g_now;
+}
+
+uint16_t ctx_test_coro_clean_num(const struct coro_stu *co)
+{
+    return (co != NULL) ? co->ctx_clean_num : 0;
+}
+
+uint32_t ctx_test_ready_count(void)
+{
+    return g_ready_count;
 }
 
 int ctx_test_run(uint32_t max_steps)

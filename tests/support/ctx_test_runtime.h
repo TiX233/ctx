@@ -12,6 +12,7 @@
  *   - _yield()                    -> ctx_coro_wake(co, 0)
  *   - _await / _await_static calls to other translated functions
  *   - small object/frame pools with ctx_mem_alloc()/ctx_mem_free() etc.
+ *   - _scope/_clean cancellation cleanup and ctx_coro_destroy() chain removal
  *
  * Everything runs on a virtual tick in a single scheduler loop, so tests are
  * deterministic and need no OS, threads, Windows headers, or real time.
@@ -21,6 +22,10 @@
  *   - ltx alarms/topics internal data structures, multi-core, real interrupts
  *   - blocking semantics of delay_ticks()/wait_topic() outside a coroutine
  *   - preemption/pause corner cases of the real scheduler
+ *   - production ltx subscriber-callback dispatch: ltx_Topic_publish() here
+ *     simply wakes/enqueues waiters, so destroying another subscriber *inside*
+ *     the same topic subscriber callback cannot be reproduced. Destroying a
+ *     peer waiter after publish (e.g. from a topic-woken task) is supported.
  *
  * Before every scheduler callback the runtime poisons a sizeable region of the
  * C stack below the scheduler's frame. An automatic variable that the
@@ -28,6 +33,10 @@
  * coroutine frame will therefore read poisoned bytes after resume (most
  * reliably at -O0), turning a silent lifetime bug into a deterministic test
  * failure. See CTX_TEST_STACK_CLOBBER_BYTES below.
+ *
+ * ctx_coro_destroy() also poisons the stack before each cleanup callback, so an
+ * automatic variable that a _clean block reads without the translator forcing
+ * it into the coroutine frame fails in the same way.
  */
 #ifndef CTX_TEST_RUNTIME_H
 #define CTX_TEST_RUNTIME_H
@@ -79,6 +88,10 @@ extern "C" {
 #define _var_frame
 #define _var_local
 
+/* Resource-scope keywords; must match ctx/ctx.h exactly. */
+#define _scope      do
+#define _clean      while(0);
+
 /* Mirrors ctx/ctx.h. Like the real macro it uses the GNU comma-swallowing
  * extension when no variadic argument is supplied (GCC warns under -pedantic
  * for that case). Fixtures that target -pedantic call _co_<func>(NULL, NULL)
@@ -122,15 +135,16 @@ struct ltx_Alarm_stu {
  * generated code touches. Runtime-internal state lives in a side table so the
  * public object stays small and user static objects need no extra init. */
 struct coro_stu {
-    uint32_t step;
+    uint16_t step;
+    uint16_t ctx_clean_num;
     uintptr_t something;                    /* task-local scratch, retval bitmask */
     uint8_t (*callback)(struct coro_stu *co);
+    struct coro_stu *father;
+    struct coro_stu *son;
     struct ltx_Topic_stu *topic_wait_for;
     struct ltx_Topic_subscriber_stu subscriber_topic;
     struct ltx_Alarm_stu alarm_next_run;
     struct ltx_Topic_subscriber_stu subscriber_alarm;
-    struct coro_stu *father;
-    struct coro_stu *son;
     void *prv_data;                         /* coroutine frame / private data */
 };
 
@@ -142,6 +156,21 @@ void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co)
 void ctx_coro_wake(struct coro_stu *co, TickType_t ticks);
 void ctx_coro_pause(struct coro_stu *co);
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks);
+/* Destroy a whole task chain: detach every node from ready/timer/topic waits,
+ * then invoke cleanup callbacks leaf->root (ctx_clean_num |= 0x8000) and release
+ * dynamic frames/objects. Static/off-pool objects are left intact but their
+ * task-table entries are removed. May be called from another task's callback;
+ * destroying the caller's own chain is not supported and increments errors.
+ *
+ * Link safety: only reciprocal, tracked links are followed
+ * (parent->son == child && child->father == parent); an inconsistent/stale link
+ * makes the current node the effective root/leaf. father/son links are cleared
+ * before nodes are released (root fields last, after its cleanup callback).
+ * An unstarted static object (callback == NULL) is a safe no-op. A completed static root can be destroyed without rerunning clean,
+ * and repeatedly destroying such a forgotten static root is safe. The test
+ * runtime calls cleanup callbacks directly (with stack poisoning) and therefore
+ * counts each non-NULL cleanup callback in stats.steps. */
+void ctx_coro_destroy(struct coro_stu *co);
 
 void delay_ticks(TickType_t ticks);
 void _co_delay_ticks(struct coro_stu *father, struct coro_stu *co, TickType_t ticks);
@@ -190,9 +219,17 @@ int ctx_test_run(uint32_t max_steps);
 /* Current virtual tick. */
 TickType_t ctx_test_tick(void);
 
+/* Read-only observation helpers for self-checking fixtures (no scheduling side
+ * effects). Useful with static coroutine objects, whose storage remains valid
+ * after completion/destroy. */
+uint16_t ctx_test_coro_clean_num(const struct coro_stu *co);
+/* Number of entries currently in the deterministic ready queue. Used by
+ * fixtures to prove ctx_coro_destroy() physically detached a READY chain. */
+uint32_t ctx_test_ready_count(void);
+
 struct ctx_test_stats {
     TickType_t now;             /* virtual tick when the stats were sampled */
-    uint32_t steps;             /* coroutine callback executions */
+    uint32_t steps;             /* scheduled + cleanup callback executions */
     uint32_t alloc_obj;         /* successful ctx_mem_alloc calls */
     uint32_t free_obj;          /* ctx_mem_free calls on pool blocks */
     uint32_t alloc_data;        /* successful ctx_mem_data_alloc calls */

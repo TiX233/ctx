@@ -10,12 +10,12 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 set(CTX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../ctx")
-set(CTX_EVENTS_DIR "${CTX_DIR}/events")
+set(CTX_MUTEX_DIR "${CTX_DIR}/mutex")
 
 file(GLOB PROJECT_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/*.c"
     "${CTX_DIR}/*.c"
-    "${CTX_EVENTS_DIR}/*.c"
+    "${CTX_MUTEX_DIR}/*.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../ltx/*.c"
 )
 
@@ -23,7 +23,7 @@ set(COMMON_C_FLAGS -Wall -g -O0)
 set(COMMON_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CTX_DIR}"
-    "${CTX_EVENTS_DIR}"
+    "${CTX_MUTEX_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../ltx"
     "${CMAKE_CURRENT_SOURCE_DIR}/ltx_config"
 )
@@ -38,7 +38,7 @@ foreach(source IN LISTS PROJECT_SOURCES)
         OUTPUT "${object_file}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
         COMMAND "${Python3_EXECUTABLE}" "${CTX_DIR}/co_trans.py" "${source}"
-        COMMAND "${CMAKE_C_COMPILER}" ${COMMON_C_FLAGS} "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CTX_DIR}" "-I${CTX_EVENTS_DIR}" "-I${CMAKE_CURRENT_SOURCE_DIR}/../ltx" "-I${CMAKE_CURRENT_SOURCE_DIR}/ltx_config" -c "${source}" -o "${object_file}"
+        COMMAND "${CMAKE_C_COMPILER}" ${COMMON_C_FLAGS} "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CTX_DIR}" "-I${CTX_MUTEX_DIR}" "-I${CMAKE_CURRENT_SOURCE_DIR}/../ltx" "-I${CMAKE_CURRENT_SOURCE_DIR}/ltx_config" -c "${source}" -o "${object_file}"
         DEPENDS "${source}" "${CTX_DIR}/co_trans.py"
         COMMENT "Compiling ${source} with coro preprocessing"
         VERBATIM

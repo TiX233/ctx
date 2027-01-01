@@ -12,9 +12,9 @@ program.  For every fixture and optimization level (-O0, -O2) this module:
   4. runs the executable and requires exit code 0, its "PASS <fixture>" marker,
      and clean runtime pool/scheduler accounting (asserted inside the fixture).
 
-Fixtures exercise the runtime's per-dispatch stack clobber, so an automatic
-variable that the translator failed to promote reads poisoned stack bytes after
-resume instead of silently working by accident.
+Fixtures exercise the runtime's per-dispatch and per-cleanup stack clobber, so
+an automatic variable that the translator failed to promote reads poisoned stack
+bytes after resume / during cancellation instead of silently working by accident.
 
 Fixture matrix (``tests/fixtures/``):
 
@@ -40,6 +40,60 @@ Fixture matrix (``tests/fixtures/``):
 * ``13_wait_topic`` - built-in wait_topic success and timeout.
 * ``14_static_async`` - _async static linkage propagation to generated
   prototypes/definitions.
+* ``15_clean_normal_nested`` - normal nested/sequential _scope/_clean blocks,
+  child-coroutine clean, and ctx_clean_num reset to 0 on a static root.
+* ``16_clean_cancel_nested`` - ctx_coro_destroy() from another running task
+  while parent/child scopes are suspended; leaf-to-root clean order, no
+  post-clean business code, resource release, timer detached, pool accounting.
+* ``17_clean_early_exit`` - return (void/non-void), break/continue across two
+  scopes, and goto leaving scopes; inline clean order and post-clean transfers.
+* ``18_clean_use_promotion`` - clean reads reassigned scalar, local array,
+  struct and pointer locals outside the scope; cancellation relies on forced
+  promotion and the pre-cleanup stack poison; task without a scope also cancels
+  without running post-await code.
+* ``19_clean_static_child`` - destroy a static _await_static child handle while
+  its scope is active: climbs to the dynamic root, runs child then parent clean,
+  leaves the static object/frame intact but removes its task-table record.
+* ``20_clean_ready_completed`` - destroy a READY root whose child has already
+  completed; completed child and root are both detached/cleaned, the physical
+  READY-queue entry is removed, and a subsequent task can reuse the freed pool
+  block safely.
+* ``21_clean_topic_detach`` - destroy a task suspended on wait_topic with a long
+  timeout inside a scope; topic waiter and timer are detached, later publish
+  wakes nothing, and the scheduler ends at the driver's tick rather than the
+  cancelled timeout.
+* ``22_clean_static_lifecycle`` - never-started static object destroy is a safe
+  no-op; a normally completed static root can be destroyed without rerunning its
+  clean, its frame stays intact, its task-table record is removed, and a second
+  destroy of the forgotten static root is safe.
+* ``23_clean_static_child_completed`` - a completed static child still has a
+  father pointer to its live parent while parent->son is already NULL; destroy
+  of the child uses valid-link checks, treats it as the effective root, does not
+  destroy the parent, does not rerun child clean, and clears child links.
+* ``24_clean_topic_peer_destroy`` - two waiters on one topic are woken by a
+  publish; waiter A destroys waiter B while B is READY with an active scope, so
+  B's ready entry is removed and B's clean runs without its post-wait code.
+
+Clean/destroy runtime scope and limitations:
+
+* ``ctx_coro_destroy`` handles the whole effective root-to-leaf chain, detaches
+  every node from ready/timer/topic waiting, runs clean callbacks leaf-to-root
+  after stack poisoning, frees dynamic frames/objects, and clears father/son
+  links. It follows only reciprocal tracked links; stale father/son pointers
+  make the current node the effective root/leaf instead of being followed.
+* Destroying a chain from another task's callback is supported (including a
+  topic-woken task destroying a peer waiter). Destroying the caller's own chain
+  is intentionally unsupported and is counted in ``errors``.
+* The test runtime's ``ltx_Topic_publish`` enqueues waiters rather than invoking
+  ltx subscriber callbacks, so the production "destroy another subscriber
+  during the same subscriber callback" dispatch cannot be reproduced here;
+  fixture 24 models the nearest equivalent after publish. This is documented in
+  ``tests/support/ctx_test_runtime.h`` and ``works/dev-runtime/``.
+* Static/off-pool objects are never physically freed by the test runtime; their
+  task-table records are removed (``rt_forget``). ``ctx_coro_destroy`` on an
+  unstarted static object (``callback == NULL``) is a safe no-op. A completed
+  static root may be destroyed (its clean must not rerun) and repeated destroy
+  is safe.
 
 Missing translator or C compiler produces a clear skip, never a false pass.
 No third-party dependencies; run with::
