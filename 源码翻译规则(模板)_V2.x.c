@@ -16,12 +16,19 @@
 //      运行时字段为 co->ctx_clean_num（不是 co->clean）
 //      仅 has_suspend=true 的 scope 参与取消状态机；标签为 _ctxgen_clean_<函数名>_<路径>
 //      支持 return / 跨 scope break、continue / 离开 scope 的 goto 的 finally 清理
+//      无任何 has_suspend scope 的函数不再生成 clean 头部（无 if(high){ return 0; }、无 switch），
+//        生成器不再在 callback 中引用/写入 ctx_clean_num（用户代码读取公开字段不受影响）；
+//        有 has_suspend scope 的函数保持 high-bit switch 前缀
+//      callback 正常结束不再生成有效 co->ctx_clean_num = 0;，改为注释行（与 step=0 复位注释同风格）；
+//        wrapper 仍初始化 co->ctx_clean_num = 0；scope 正常出口/早退内联清理的复位逻辑不变
 //      详细规则、限制与设计讨论见 docs/任务安全取消_实现说明.md
 //
 // clean 规则摘要：
 //      _scope { ... } _clean { ... } 必须成对带花括号，且不能直接作为 if/else/while/do/for/switch 的无花括号子语句；
 //      只有 body 子树含挂起（has_suspend）的 scope 写 ctx_clean_num、生成 clean label/prologue case/末尾分支；
 //      无挂起 scope 仍正常生成并执行 clean，但不参与取消状态机；
+//      函数内没有任何 has_suspend scope 时完全不生成 clean 头部（生成器不引用/写入 ctx_clean_num，用户可读公开字段）；
+//      callback 正常结束只保留注释 // co->ctx_clean_num = 0; // 复位清理状态，wrapper 仍初始化 0；
 //      _clean 必须同步：禁止 _await/_yield/_async、嵌套 scope/clean、return/goto/用户标签/static/extern/_var_*、越界 break/continue；
 //      本地 if/循环/switch（含自己的 case/default）允许；
 //      可取消 scope 的 clean 引用的入口可见局部强制提升；被 clean 引用的 _var_local 报 E3007；带初始化器的数组强制提升报 E3011；
@@ -105,7 +112,11 @@ void xxx(void){
 uint8_t _cocb_函数名(struct coro_stu *co){
     struct _coval_函数名 *_prv_data = (struct _coval_函数名 *)co->prv_data;
 
-    if(co->ctx_clean_num & 0x8000){ // 外界要求清理（所有 async 函数都有此前缀，包括无 scope 的函数）
+    // 仅当函数至少有一个 has_suspend=true 的 scope 时生成以下 clean 取消前缀（位于 step switch 之前）；
+    // 无 has_suspend scope 的函数（无 scope 或仅无挂起 scope）完全不生成 clean 头部：
+    // 既无下面的 if/switch，也无 if(co->ctx_clean_num & 0x8000){ return 0; }；
+    // 生成器不在 callback 中经 co 访问 ctx_clean_num（用户代码读取公开字段不受影响）。
+    if(co->ctx_clean_num & 0x8000){ // 外界要求清理（仅 cancellable 函数生成）
         switch(co->ctx_clean_num & 0x7FFF){
             // 翻译脚本按源码先序 id 与嵌套路径生成；仅 has_suspend=true 的 scope 出现
             case 1: goto _ctxgen_clean_函数名_1;
@@ -117,8 +128,6 @@ uint8_t _cocb_函数名(struct coro_stu *co){
             default: return 0;
         }
     }
-    // 若函数没有任何 has_suspend scope，则只生成：
-    // if(co->ctx_clean_num & 0x8000){ return 0; }
 
     switch(co->step){
         // xxx 由 1 起
@@ -229,7 +238,8 @@ _ctxgen_label_函数名_下一步骤编号: ;
 
     // 无挂起 scope：不写 ctx_clean_num、无 label/case/high-bit 分支，但正常/早退仍执行 clean。
     // 早退 finally（return / 跨 scope break、continue / 离开 scope 的 goto）先内联被退出
-    // scope 的 clean（内→外，独立 { } 包裹），再恢复目标层最近活动 has_suspend scope id/0。
+    // scope 的 clean（内→外，独立 { } 包裹）；仅包含 has_suspend scope 的函数再写
+    // ctx_clean_num 复位/恢复（非 cancellable 函数状态恒 0，不写冗余状态）。
     // 跨 scope 的 break/continue 因 _scope 宏(do...while(0))会捕获字面 break/continue，
     // 改写为 goto _ctxgen_break_<函数名>_<n> / _ctxgen_continue_<函数名>_<n>（仅被引用时输出）。
 
@@ -247,8 +257,8 @@ _ctxgen_label_函数名_下一步骤编号: ;
 
     // 在函数最后插入收尾操作
 _ctxgen_end_函数名: ;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
-    // co->ctx_clean_num = 0;
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
         ctx_mem_free(co);
@@ -295,7 +305,7 @@ struct coro_stu* _co_函数名(struct coro_stu *father, struct coro_stu *co, 函
 
     // 运行/启动该任务
     co->step = 0;
-    co->ctx_clean_num = 0;
+    co->ctx_clean_num = 0; // wrapper 仍初始化清理状态（callback 正常结束不再写回）
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;

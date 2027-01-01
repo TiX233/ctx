@@ -4,15 +4,17 @@
  * suspended.
  *
  * Covers:
- *   - ctx_coro_destroy(&g_static_child) passed a CHILD handle: the runtime must
- *     climb to the dynamic parent root and destroy the whole parent->child
- *     chain, while static objects can never be physically freed by ctx_mem_free;
+ *   - ctx_coro_pause(&g_static_child) then ctx_coro_destroy(&g_static_child)
+ *     passed a CHILD handle: pause and destroy must both climb to the dynamic
+ *     parent root and cover the whole parent->child chain, while static objects
+ *     can never be physically freed by ctx_mem_free;
  *   - the static child's clean and the dynamic parent's clean both run, child
  *     first, and post-await/post-clean business code is skipped;
  *   - the static object's priv_data/frame remains intact after destruction;
  *   - the static object's task-table record is still removed (live_static == 0),
  *     dynamic parent and driver roots are freed, and no timer for the child's
- *     delay remains (scheduler ends at tick 3).
+ *     delay remains (scheduler ends at tick 3);
+ *   - both active scopes run their cleanup callback (steps delta 2).
  *
  * Self-checking: exit 0 + "PASS 19_clean_static_child".
  */
@@ -41,6 +43,8 @@ static int g_child_after_await;
 static int g_child_after_clean;
 static int g_clean_order[2];
 static int g_clean_order_len;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 _async void static_child(int v)
 {
@@ -83,7 +87,10 @@ _async void static_parent(int v)
 _async void driver(int wait_ticks)
 {
     _await delay_ticks(wait_ticks);
-    ctx_coro_destroy(&g_static_child); /* child handle -> climbs to dynamic root */
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(&g_static_child);   /* child handle -> pauses parent chain */
+    ctx_coro_destroy(&g_static_child); /* climbs to dynamic root; destroys chain */
+    g_steps_after_destroy = (int)ctx_test_get_stats().steps;
     return;
 }
 
@@ -107,6 +114,8 @@ int main(void)
     g_clean_order[0] = 0;
     g_clean_order[1] = 0;
     g_clean_order_len = 0;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
 
     frame_before = g_static_child.prv_data;
     CHECK(frame_before != NULL);
@@ -128,6 +137,7 @@ int main(void)
     CHECK(g_parent_after_clean == 0);
     CHECK(g_child_after_await == 0);
     CHECK(g_child_after_clean == 0);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 2);
     CHECK(g_static_child.prv_data == frame_before);
     CHECK(g_static_child.prv_data != NULL);
     CHECK(g_static_child.father == NULL);

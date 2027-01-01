@@ -1,11 +1,13 @@
 /*
- * 21_clean_topic_detach.c - destroy a task that is suspended on wait_topic
- * inside an active scope.
+ * 21_clean_topic_detach.c - pause then destroy a task that is suspended on
+ * wait_topic inside an active scope.
  *
  * The target waits on g_topic with a long timeout (tick 100). The driver
- * destroys it at tick 3, publishes g_topic afterwards (there must be no stale
- * waiter to wake), waits one more tick and finishes. The scheduler must end at
- * tick 4, not tick 100, with waiting_topics == 0 and clean having run once.
+ * pauses it at tick 3 (pause removes the topic waiter and timeout; destroy no
+ * longer detaches scheduling), destroys it, publishes g_topic afterwards (there
+ * must be no stale waiter to wake), waits one more tick and finishes. The
+ * scheduler must end at tick 4, not tick 100, with waiting_topics == 0, clean
+ * having run once and exactly one cleanup step counted.
  *
  * Self-checking: exit 0 + "PASS 21_clean_topic_detach".
  */
@@ -29,6 +31,10 @@ static int g_clean_calls;
 static int g_after_await;
 static int g_after_clean;
 static int g_driver_done;
+static int g_waiting_before_pause;
+static int g_waiting_after_pause;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 _async void topic_target(int id)
 {
@@ -48,10 +54,15 @@ _async void topic_target(int id)
 _async void driver(int wait_ticks)
 {
     _await delay_ticks(wait_ticks);
+    g_waiting_before_pause = (int)ctx_test_get_stats().waiting_topics;
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(g_target_handle);
+    g_waiting_after_pause = (int)ctx_test_get_stats().waiting_topics;
     ctx_coro_destroy(g_target_handle);
+    g_steps_after_destroy = (int)ctx_test_get_stats().steps;
     g_target_handle = NULL;
 
-    /* No waiter should remain for g_topic after destroy. */
+    /* Pause must already have removed the waiter/subscription. */
     ltx_Topic_publish(&g_topic);
     _await delay_ticks(1);
     g_driver_done = 1;
@@ -72,6 +83,10 @@ int main(void)
     g_after_clean = 0;
     g_driver_done = 0;
     g_target_handle = NULL;
+    g_waiting_before_pause = -1;
+    g_waiting_after_pause = -1;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
 
     g_target_handle = _start_async(NULL, topic_target, 5);
     _start_async(NULL, driver, 3);
@@ -85,6 +100,9 @@ int main(void)
     CHECK(g_after_await == 0);
     CHECK(g_after_clean == 0);
     CHECK(g_driver_done == 1);
+    CHECK(g_waiting_before_pause == 1);
+    CHECK(g_waiting_after_pause == 0);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 1);
     CHECK(s.now == 4);
     CHECK(s.live_dynamic == 0);
     CHECK(s.live_static == 0);

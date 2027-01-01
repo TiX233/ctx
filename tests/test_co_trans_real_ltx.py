@@ -16,11 +16,22 @@ Two fixtures are covered:
 * ``tests/fixtures/real_ltx/clean_smoke.c`` (driver ``real_ltx_clean_main.c``):
   six phases of ``_scope``/``_clean`` cancellation and normal cleanup on the
   real ltx+ctx runtime, including nested parent/child chains, a no-scope task,
-  wait_topic/timer detachment, destroying a READY parent with a completed
-  child (the production ``ctx_coro_destroy`` fix) and a static ``_await_static``
-  child.  The fixture/driver are compiled with the full strict flag set; only
-  the published ``ctx/ctx.c`` is compiled with ``-Wno-unused-parameter`` for
-  its historical unused parameters.
+  wait_topic/timer detachment, pausing a READY parent with a completed child
+  (round-3 contract: ``ctx_coro_pause`` owns all scheduling detach and must be
+  called before ``ctx_coro_destroy``), and a static ``_await_static`` child.
+  The fixture/driver are compiled with the full strict flag set; only the
+  published ``ctx/ctx.c`` is compiled with ``-Wno-unused-parameter`` for its
+  historical unused parameters.
+
+The module also carries a single ``CORE_NUM=2`` compile/link regression for the
+published multi-core ``ctx/ctx.c``: it uses a portable temporary ``ltx_config.h``
+(no-op critical sections and hooks, virtual tick; no Windows headers), asserts
+that the experimental ``#warning`` appears in the compiler diagnostics, that
+both published sources compile, and that a minimal caller links and runs
+``ctx_coro_pause`` + ``ctx_coro_destroy`` safely on a zero-initialized object
+(pause first even for this early-return path). The multi-core
+``#warning`` is expected, so ``ctx.c`` is intentionally compiled without
+``-Werror``; a warning must never be reported as a product failure.
 
 The primary compile/run coverage is in ``tests/test_co_trans_compile.py``; this
 file is optional integration and skips cleanly when the compiler or the new
@@ -67,6 +78,7 @@ from co_testlib import (  # noqa: E402
     expected_outputs,
     find_c_compiler,
     run_cli,
+    run_command,
     run_executable,
     temp_workspace,
 )
@@ -185,20 +197,26 @@ class RealLtxCleanTests(unittest.TestCase):
     virtual-clock test config:
 
     0. normal nested scopes + dynamic child (static root): clean order and
-       ``ctx_clean_num`` reset on completion;
-    1. dynamic parent -> child chain destroyed while suspended in nested
-       scopes: leaf->root clean and stale child timer removal;
-    2. no-scope task cancelled during ``delay_ticks(50)``: clean prologue skips
-       post-await business and the timer is detached;
-    3. task suspended in ``wait_topic(timeout=100)`` destroyed, then topic
-       published: subscription + timeout alarm removed, no stale wake-up;
-    4. READY parent with a completed child destroyed: the production
-       ``ctx_coro_destroy`` physically detaches the queued READY topic, cleans
-       the completed child without rerunning its clean, frees the chain, and a
-       new task reusing the freed pool blocks runs exactly once;
-    5. static ``_await_static`` child cancelled through the static handle:
-       destroy climbs to the dynamic parent, cleans child then parent, clears
-       the static links, keeps the static frame intact, and a repeated destroy
+       ``ctx_clean_num`` reset on completion (callback-end store is now only a
+       comment; normal scope exits restore 0);
+    1. dynamic parent -> child chain paused then destroyed while suspended in
+       nested scopes: pause removes the stale child timer, destroy runs
+       leaf->root clean and does no scheduling detach;
+    2. no-scope task paused then destroyed during ``delay_ticks(50)``: pause
+       removes the timer, the low clean bits are 0 so destroy skips the cleanup
+       callback entirely, and post-await business never runs;
+    3. task suspended in ``wait_topic(timeout=100)`` paused then destroyed, then
+       topic published: pause removes the subscription + timeout alarm, no
+       stale wake-up, destroy runs clean once;
+    4. READY parent with a completed child: pause removes the queued READY
+       parent topic and pauses the completed child; destroy then cleans the
+       still-active parent scope, skips the completed child's callback (low
+       clean bits 0), frees the chain, and a new task reusing the freed pool
+       blocks runs exactly once;
+    5. static ``_await_static`` child paused/destroyed through the static
+       handle: pause and destroy both climb to the dynamic parent, destroy
+       cleans child then parent, clears the static links, keeps the static frame
+       intact, and a repeated pause/destroy skips the callback (low bits 0) and
        is a safe no-op.
 
     The fixture/driver/real ltx.c are compiled with
@@ -378,6 +396,272 @@ class RealLtxCleanTests(unittest.TestCase):
 
     def test_real_ltx_clean_O2(self) -> None:
         self._check("-O2")
+
+
+MULTICORE_LTX_CONFIG = """\
+/* Portable test-only ltx_config.h for the CORE_NUM=2 compile/link regression.
+ * It is NOT a real multi-core platform layer: critical sections are no-ops and
+ * the scheduler is never started. The test only compiles published ctx.c/ltx.c,
+ * checks the experimental #warning and links a minimal ctx_coro_destroy call.
+ */
+#ifndef __LTX_CONFIG_H__
+#define __LTX_CONFIG_H__
+
+#include <stdint.h>
+
+typedef uint32_t TickType_t;
+#define LTX_MAX_TICK                    ((TickType_t)-2)
+#define LTX_INFINITE_TICK               ((TickType_t)-1)
+
+#define ltx_cfg_CORE_NUM                2
+#define ltx_cfg_USE_CTX
+
+typedef int spin_type_t;
+#define _LTX_CRITICAL_INTO()            do { } while (0)
+#define _LTX_CRITICAL_OUTO()            do { } while (0)
+
+/* ltx.c's multi-core dispatcher calls these hooks around subscriber callbacks.
+ * A real port would enter callbacks inside a critical section / set flags. */
+#define ltx_hook_before_user_call_back() do { } while (0)
+#define ltx_hook_after_user_call_back()  do { } while (0)
+
+#define ltx_cfg_USE_IDLE_SLEEP
+void ltx_link_probe_idle_in(uint8_t core_id, TickType_t sleep_ticks);
+#define ltx_hook_idle_in(core_id, sleep_ticks) \\
+    ltx_link_probe_idle_in((core_id), (sleep_ticks))
+#define _LTX_SET_SCHEDULE_FLAG()        do { } while (0)
+
+TickType_t ltx_link_probe_get_tick(void);
+#define ltx_Sys_get_tick()              ltx_link_probe_get_tick()
+
+#define ltx_section(x)                  __attribute__((section(x)))
+#define ltx_used                        __attribute__((used))
+#define ltx_align(n)                    __attribute__((aligned(n)))
+#define ltx_weak
+#define ltx_inline                      static __inline
+#define LTX_API
+
+#endif /* __LTX_CONFIG_H__ */
+"""
+
+MULTICORE_MAIN_H = """\
+#ifndef __MAIN_H__
+#define __MAIN_H__
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+#endif /* __MAIN_H__ */
+"""
+
+MULTICORE_LINK_MAIN = """\
+/* Minimal CORE_NUM=2 caller: pause before destroy, as the contract requires for
+ * every destroy call site. Production ctx_coro_pause() must be safe for NULL and
+ * for a zero-initialized object (callback == NULL, no links/no alarm); after
+ * that pause, ctx_coro_destroy() must be a safe no-op. Linking this against the
+ * multi-core ctx.o/ltx.o proves the published definitions exist and that the
+ * early-return paths run safely without a scheduler.
+ */
+#include "ltx.h"
+#include "ctx.h"
+
+#include <stdio.h>
+#include <string.h>
+
+TickType_t ltx_link_probe_get_tick(void)
+{
+    return 0;
+}
+
+void ltx_link_probe_idle_in(uint8_t core_id, TickType_t sleep_ticks)
+{
+    (void)core_id;
+    (void)sleep_ticks;
+}
+
+int main(void)
+{
+    struct coro_stu never_started;
+
+    memset(&never_started, 0, sizeof(never_started));
+
+    ctx_coro_pause(&never_started);
+    ctx_coro_pause(NULL);
+    ctx_coro_destroy(&never_started);
+    ctx_coro_destroy(NULL);
+
+    if (never_started.callback != NULL || never_started.father != NULL ||
+        never_started.son != NULL || never_started.ctx_clean_num != 0) {
+        printf("FAIL multicore link probe: destroy mutated an unstarted object\\n");
+        return 1;
+    }
+
+    printf("PASS multicore ctx_coro_destroy link probe (CORE_NUM=%d)\\n",
+           (int)ltx_cfg_CORE_NUM);
+    return 0;
+}
+"""
+
+
+class RealLtxMulticoreDestroyLinkTests(unittest.TestCase):
+    """CORE_NUM=2 compile + link regression for the published ctx_coro_destroy.
+
+    The round-3 contract requires the multi-core branch to compile and link and
+    to emit an experimental ``#warning`` telling callers to pause first and
+    drain callbacks. The test compiles ``ctx/ctx.c`` and ``examples/ltx/ltx.c``
+    with a portable temporary configuration (``CORE_NUM=2``, no-op critical
+    sections/hooks, virtual tick; no Windows headers), asserts the warning text
+    is present in the compiler output, links a minimal caller against the real
+    objects and runs it. The caller obeys the contract for every destroy call
+    site: ``ctx_coro_pause(&never_started); ctx_coro_pause(NULL);`` before
+    ``ctx_coro_destroy(...)``; production pause must be safe for NULL and a
+    zero-initialized object, and destroy must then be a safe no-op.
+
+    ``ctx.c`` is deliberately compiled WITHOUT ``-Werror`` here: the expected
+    multi-core ``#warning`` must not be treated as a product failure. A failed
+    compile for any other reason, a missing warning, or a link failure is still
+    reported as a test failure.
+    """
+
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if find_c_compiler() is None:
+            raise unittest.SkipTest(
+                "no C compiler found (set CC or install gcc/clang/cc); "
+                "skipping optional multi-core link regression"
+            )
+        missing = [
+            str(path)
+            for path in (
+                REAL_CTX_SOURCE,
+                REAL_LTX_SOURCE,
+                REPO_ROOT / "examples" / "ltx" / "ltx.h",
+                REPO_ROOT / "ctx" / "ctx.h",
+            )
+            if not path.is_file()
+        ]
+        if missing:
+            raise unittest.SkipTest(
+                "optional multi-core layer unavailable; missing: " + ", ".join(missing)
+            )
+
+    def _compile_strict_obj(
+        self, label: str, source: Path, output: Path, include_dirs: list[Path], workspace: Path
+    ) -> Path:
+        try:
+            return compile_c(
+                sources=[source],
+                output=output,
+                include_dirs=include_dirs,
+                extra_flags=["-O2", "-c"],
+                cwd=workspace,
+            )
+        except CompileError as exc:
+            self.fail(f"multi-core link regression: {label} failed strict compile\n{exc}")
+
+    def test_multicore_ctx_destroy_compiles_links_and_warns(self) -> None:
+        compiler = find_c_compiler()
+        self.assertIsNotNone(compiler)
+        with temp_workspace(prefix="co_trans_real_ltx_mc_") as workspace:
+            config_dir = workspace / "mc_config"
+            config_dir.mkdir()
+            (config_dir / "ltx_config.h").write_text(
+                MULTICORE_LTX_CONFIG, encoding="utf-8"
+            )
+            (config_dir / "main.h").write_text(MULTICORE_MAIN_H, encoding="utf-8")
+            main_source = workspace / "multicore_link_main.c"
+            main_source.write_text(MULTICORE_LINK_MAIN, encoding="utf-8")
+
+            include_dirs = [
+                config_dir,
+                REPO_ROOT / "ctx",
+                REPO_ROOT / "examples" / "ltx",
+            ]
+            ctx_obj = workspace / "ctx_mc.o"
+
+            # Deliberately no -Werror: the multi-core #warning (and pedantic's
+            # "#warning is a GCC extension") is the expected behaviour under
+            # test. Unused parameters in published ctx.c are historical; the
+            # warning text we assert on is unaffected by silencing them.
+            command = [
+                compiler,
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-pedantic",
+                "-Wno-unused-parameter",
+                "-O2",
+                "-c",
+                str(REAL_CTX_SOURCE),
+                "-o",
+                str(ctx_obj),
+                *(f"-I{path}" for path in include_dirs),
+            ]
+            ctx_result = run_command(
+                command, cwd=workspace, timeout=120, errors="replace"
+            )
+            diagnostics = (ctx_result.stdout or "") + "\n" + (ctx_result.stderr or "")
+            self.assertEqual(
+                ctx_result.returncode,
+                0,
+                msg=(
+                    "CORE_NUM=2 ctx/ctx.c failed to compile\n"
+                    f"command: {' '.join(command)}\n"
+                    f"stdout:\n{ctx_result.stdout}\nstderr:\n{ctx_result.stderr}"
+                ),
+            )
+            for token in ("#warning", "ctx_coro_destroy", "multi-core", "experimental"):
+                self.assertIn(
+                    token,
+                    diagnostics,
+                    msg=(
+                        f"expected multi-core #warning token {token!r} missing from "
+                        f"ctx.c compiler diagnostics\nstdout:\n{ctx_result.stdout}\n"
+                        f"stderr:\n{ctx_result.stderr}"
+                    ),
+                )
+
+            ltx_obj = self._compile_strict_obj(
+                "examples/ltx/ltx.c", REAL_LTX_SOURCE, workspace / "ltx_mc.o",
+                include_dirs, workspace,
+            )
+            main_obj = self._compile_strict_obj(
+                "multicore_link_main.c", main_source, workspace / "multicore_link_main.o",
+                include_dirs, workspace,
+            )
+
+            exe = workspace / "multicore_link.exe"
+            try:
+                compile_c(
+                    sources=[ctx_obj, ltx_obj, main_obj],
+                    output=exe,
+                    extra_flags=["-O2"],
+                    cwd=workspace,
+                )
+            except CompileError as exc:
+                self.fail(
+                    "CORE_NUM=2 ctx/ctx.c + examples/ltx/ltx.c + minimal caller "
+                    f"failed to link\n{exc}"
+                )
+
+            result = run_executable(exe, cwd=workspace, timeout=15)
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=(
+                    f"multi-core link probe exited {result.returncode}\n"
+                    f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+                ),
+            )
+            self.assertIn(
+                "PASS multicore ctx_coro_destroy link probe (CORE_NUM=2)",
+                result.stdout,
+                msg=f"multi-core link probe PASS marker missing:\n{result.stdout}",
+            )
+            self.assertNotIn("FAIL", result.stdout)
 
 
 if __name__ == "__main__":

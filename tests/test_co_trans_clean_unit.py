@@ -14,11 +14,15 @@ Coverage:
 * clean scope IDs (source pre-order), nesting paths (``1``, ``1_1``, ``1_2``,
   ``2``, ``2_1``), labels ``_ctxgen_clean_<func>_<path>``, ``parent_id``,
   ``has_suspend`` and ``forced_promoted``;
-* the cancellation prologue on every callback (including functions without
-  scopes), before the step switch, with case id -> that scope's own label;
+* round 3 clean-state optimization: only functions with at least one
+  ``has_suspend=true`` scope keep the cancellation prologue (before the step
+  switch, case id -> that scope's own label); functions with no scope or only
+  non-suspending scopes emit no clean header and never reference
+  ``ctx_clean_num`` in their callback; wrapper init stays;
 * normal execution state transitions (enter id, restore parent/0, top-level
   high-bit sets ``0x8000`` + ``return 0``, nested high-bit jumps to the parent);
-* wrapper and callback-end ``ctx_clean_num`` reset;
+  callback-end reset is comment-only (no effective store), while normal clean
+  exits and early-exit inline cleanup keep restoring the proper state;
 * early ``return``/``break``/``continue``/``goto`` cleanup inlining (inner to
   outer, independent blocks, no duplicated comments/labels/steps);
 * forced promotion of locals referenced by a clean block of a suspending scope,
@@ -724,28 +728,37 @@ class CleanTestCase(unittest.TestCase):
                 )
 
     def assert_prologue(self, result, plan):
-        """Every callback has the clean prologue before its step switch."""
+        """Cancelling callbacks keep the clean prologue; others must not reference ctx_clean_num.
+
+        Round 3: a function with NO has_suspend scope (no scope at all, or only
+        non-suspending scopes) cannot be cancelled mid-scope, so the callback
+        must not emit any clean header (`if(...ctx_clean_num & 0x8000)` or a
+        clean switch) and must not reference ctx_clean_num at all.  Functions
+        with a has_suspend scope retain the high-bit switch prologue.
+        """
         coro = result.coro_source
         name = plan.name
         co = co_var_of(coro, name)
         body = callback_body(coro, name)
         scopes = clean_scopes(plan)
         cancelling = [s for s in scopes if clean_attr(s, "has_suspend")]
-        switch_index = _switch_index(body, co)
-        highbit = re.search(
-            rf"if\s*\(\s*{re.escape(co)}->ctx_clean_num\s*&\s*0x8000\s*\)", body
-        )
-        self.assertIsNotNone(
-            highbit,
-            f"_cocb_{name} must start with `if ({co}->ctx_clean_num & 0x8000)`",
-        )
-        assert highbit is not None
-        if switch_index is not None:
-            self.assertLess(
-                highbit.start(), switch_index,
-                "clean high-bit prologue must appear before switch(co->step)",
-            )
+        body_active = active_c_text(body)
         if cancelling:
+            switch_index = _switch_index(body, co)
+            highbit = re.search(
+                rf"if\s*\(\s*{re.escape(co)}->ctx_clean_num\s*&\s*0x8000\s*\)", body
+            )
+            self.assertIsNotNone(
+                highbit,
+                f"_cocb_{name} has a has_suspend scope and must start with "
+                f"`if ({co}->ctx_clean_num & 0x8000)`",
+            )
+            assert highbit is not None
+            if switch_index is not None:
+                self.assertLess(
+                    highbit.start(), switch_index,
+                    "clean high-bit prologue must appear before switch(co->step)",
+                )
             self.assertRegex(
                 clean_switch_region(coro, name),
                 rf"switch\s*\(\s*{re.escape(co)}->ctx_clean_num\s*&\s*0x7FFF\s*\)",
@@ -774,17 +787,41 @@ class CleanTestCase(unittest.TestCase):
                 "non-suspending scope ids must not appear as clean prologue cases",
             )
         else:
-            self.assertRegex(
-                clean_switch_region(coro, name),
-                rf"if\s*\(\s*{re.escape(co)}->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{{\s*"
-                rf"return\s+0\s*;\s*\}}",
-                "function without cancelling scopes must still return 0 when cancelled",
+            self.assertNotIn(
+                "ctx_clean_num", body_active,
+                f"_cocb_{name} has no has_suspend scope and must not contain any "
+                f"ctx_clean_num reference (including the old clean prologue):\n{body_active[:800]}",
             )
             self.assertNotIn(
-                "ctx_clean_num & 0x7FFF", active_c_text(callback_body(coro, name)),
-                "no cancelling scope means no clean case switch",
+                "0x8000", body_active,
+                f"_cocb_{name} must not emit a clean high-bit prologue",
             )
             self.assertEqual(clean_case_pairs(coro, name), [])
+
+    def assert_callback_end_comment_only(self, result, plan):
+        """Normal callback completion documents the reset as a comment, not an effective store."""
+        coro = result.coro_source
+        name = plan.name
+        co = co_var_of(coro, name)
+        raw = callback_body(coro, name)
+        active = active_c_text(raw)
+        self.assertRegex(
+            raw,
+            r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+            f"_cocb_{name} normal end must document the ctx_clean_num reset as a comment",
+        )
+        father = re.search(
+            rf"if\s*\(\s*{re.escape(co)}->father\s*==\s*NULL\s*\)", active
+        )
+        self.assertIsNotNone(father, f"_cocb_{name} lacks the normal completion block")
+        assert father is not None
+        before = active[:father.start()].rstrip()
+        self.assertNotRegex(
+            before,
+            r"ctx_clean_num\s*=\s*0\s*;\s*$",
+            f"_cocb_{name} must not end with an effective `ctx_clean_num = 0;` store "
+            f"(only a comment is allowed)",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +889,7 @@ class CleanPlanStructureTests(CleanTestCase):
         coro = result.coro_source
         co = co_var_of(coro, "task")
         self.assert_prologue(result, plan)
+        self.assert_callback_end_comment_only(result, plan)
         self.assert_scope_definitions(result, plan)
         # Entering the scope sets clean id 1 inside the scope body.
         cleaned = active_c_text(coro)
@@ -891,6 +929,7 @@ class CleanPlanStructureTests(CleanTestCase):
         coro = result.coro_source
         co = co_var_of(coro, "task")
         active = active_c_text(coro)
+        callback_active = active_c_text(callback_body(coro, "task"))
         scope = clean_scopes(plan)[0]
         self.assertFalse(clean_attr(scope, "has_suspend"))
         self.assert_prologue(result, plan)
@@ -912,10 +951,15 @@ class CleanPlanStructureTests(CleanTestCase):
             r"_scope\s*\{\s*x\s*=\s*1\s*;\s*\}\s*_clean\s*\{\s*use\s*\(\s*x\s*\)\s*;\s*\}",
             "non-suspending scope keeps plain _scope/_clean bodies without state code",
         )
-        self.assertEqual(
-            active.count("ctx_clean_num = 0;"), 2,
-            "only the wrapper init and callback-end reset should write 0",
+        self.assertNotIn(
+            "ctx_clean_num", callback_active,
+            "a function whose only scope is non-suspending must not reference ctx_clean_num in its callback",
         )
+        self.assertEqual(
+            active.count("ctx_clean_num = 0;"), 1,
+            "only the wrapper initializes ctx_clean_num = 0; the callback has no ctx_clean_num store",
+        )
+        self.assert_callback_end_comment_only(result, plan)
         # Plan and --explain still list the non-suspending clean point.
         metadata = coro.split("*/", 1)[0]
         self.assertRegex(metadata, r"id=1 path=1 .*has_suspend=false")
@@ -953,7 +997,8 @@ class CleanPlanStructureTests(CleanTestCase):
         self.assert_prologue(result, self.plan(result))
         self.assert_scope_definitions(result, self.plan(result))
 
-    def test_wrapper_and_callback_end_reset_clean_state(self):
+    def test_wrapper_init_and_callback_end_reset_is_comment_only(self):
+        """Wrapper still initializes ctx_clean_num; callback end only documents the reset."""
         result = self.assert_ok(self.SUSPENDING_SIMPLE, "clean_basic.c")
         coro = result.coro_source
         co = co_var_of(coro, "task")
@@ -963,19 +1008,21 @@ class CleanPlanStructureTests(CleanTestCase):
             "wrapper must initialize ctx_clean_num = 0",
         )
         self.assertRegex(wrapper, r"->step\s*=\s*0\s*;", "wrapper must still reset step")
-        body = callback_body(coro, "task")
-        end = re.search(r"if\s*\(\s*" + re.escape(co) + r"->father\s*==\s*NULL\s*\)", body)
-        self.assertIsNotNone(end, "callback must retain its normal completion block")
-        assert end is not None
-        tail = body[: end.start()]
-        last_reset = tail.rfind(f"{co}->ctx_clean_num = 0;")
-        self.assertGreaterEqual(
-            last_reset, 0,
-            "callback normal completion path must reset ctx_clean_num to 0",
+        self.assert_callback_end_comment_only(result, self.plan(result))
+        # The callback still restores ctx_clean_num = 0 on the normal clean path
+        # of the top-level cancelling scope (only the callback-end store moved
+        # into a comment); the normal completion block itself remains intact.
+        active = active_c_text(callback_body(coro, "task"))
+        self.assertEqual(
+            len(re.findall(r"(?:[A-Za-z_]\w*\s*->\s*)?ctx_clean_num\s*=\s*0\s*;", active)),
+            1,
+            "the only effective ctx_clean_num = 0 store in the callback is the "
+            "top-level clean normal-exit restore",
         )
-        self.assertLess(
-            len(tail) - last_reset, 220,
-            "callback-end ctx_clean_num = 0 must be adjacent to the normal completion block",
+        self.assertRegex(
+            active,
+            rf"if\s*\(\s*{re.escape(co)}->father\s*==\s*NULL\s*\)",
+            "callback normal completion block must remain",
         )
 
     def test_user_locals_named_co_or_father_use_fresh_object_in_clean_state(self):
@@ -1014,7 +1061,7 @@ class CleanPlanStructureTests(CleanTestCase):
                     "clean state must use the fresh coroutine pointer name",
                 )
 
-    def test_no_scope_function_still_has_clean_prefix(self):
+    def test_no_scope_function_has_no_clean_prologue(self):
         source = (
             "_async void plain(void)\n"
             "{\n"
@@ -1027,29 +1074,26 @@ class CleanPlanStructureTests(CleanTestCase):
         self.assertEqual(clean_scopes(plan), [])
         co = co_var_of(result.coro_source, "plain")
         body = callback_body(result.coro_source, "plain")
-        highbit = re.search(
-            rf"if\s*\(\s*{re.escape(co)}->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{{\s*return\s+0\s*;\s*\}}",
-            body,
+        active_body = active_c_text(body)
+        self.assertNotIn(
+            "ctx_clean_num", active_body,
+            "a no-scope function must not emit a clean prologue or reference ctx_clean_num",
         )
-        self.assertIsNotNone(
-            highbit,
-            "even a function without _scope must return 0 when cancelled",
-        )
-        assert highbit is not None
+        self.assertNotIn("0x8000", active_body)
         switch_index = _switch_index(body, co)
         self.assertIsNotNone(switch_index)
-        assert switch_index is not None
-        self.assertLess(
-            highbit.start(), switch_index,
-            "no-scope clean prefix must appear before the step switch",
-        )
         self.assert_prologue(result, plan)
         self.assertEqual(clean_case_pairs(result.coro_source, "plain"), [])
         _sig, wrapper = wrapper_definition(result.coro_source, "plain")
-        self.assertRegex(wrapper, r"->ctx_clean_num\s*=\s*0\s*;")
-        self.assertIn("ctx_clean_num = 0;", active_c_text(result.coro_source))
+        self.assertRegex(wrapper, r"->ctx_clean_num\s*=\s*0\s*;",
+                         "wrapper keeps its ctx_clean_num = 0 initialization")
+        self.assertEqual(
+            active_c_text(result.coro_source).count("ctx_clean_num = 0;"), 1,
+            "only the wrapper writes ctx_clean_num = 0; the callback has no clean state at all",
+        )
+        self.assert_callback_end_comment_only(result, plan)
 
-    def test_prologue_and_reset_exist_for_every_function_in_a_file(self):
+    def test_prologue_only_for_cancelling_functions_wrappers_reset_all(self):
         source = (
             "_async void with_scope(void)\n"
             "{\n"
@@ -1079,8 +1123,23 @@ class CleanPlanStructureTests(CleanTestCase):
         for plan in result.functions:
             with self.subTest(function=plan.name):
                 self.assert_prologue(result, plan)
+                self.assert_callback_end_comment_only(result, plan)
                 _sig, wrapper = wrapper_definition(result.coro_source, plan.name)
                 self.assertRegex(wrapper, r"->ctx_clean_num\s*=\s*0\s*;")
+        with_scope = self.plan(result, "with_scope")
+        without_scope = self.plan(result, "without_scope")
+        no_suspend = self.plan(result, "no_suspend")
+        self.assertTrue(
+            any(clean_attr(s, "has_suspend") for s in clean_scopes(with_scope))
+        )
+        self.assertIn("ctx_clean_num & 0x8000",
+                      active_c_text(callback_body(result.coro_source, "with_scope")))
+        for plan in (without_scope, no_suspend):
+            self.assertNotIn(
+                "ctx_clean_num",
+                active_c_text(callback_body(result.coro_source, plan.name)),
+                f"{plan.name} has no has_suspend scope and must have no clean prologue/state",
+            )
         self.assertEqual(
             [clean_attr(s, "id") for s in clean_scopes(self.plan(result, "with_scope"))], [1]
         )
@@ -1088,6 +1147,127 @@ class CleanPlanStructureTests(CleanTestCase):
             [clean_attr(s, "id") for s in clean_scopes(self.plan(result, "no_suspend"))], [1]
         )
         self.assertEqual(clean_scopes(self.plan(result, "without_scope")), [])
+
+    def test_callback_end_has_no_effective_clean_reset_store(self):
+        """Callback-end ctx_clean_num reset is comment-only for every function kind."""
+        cases = [
+            (
+                "no-scope",
+                "_async void task(void)\n{\n    _await tick();\n}\n",
+                False,
+            ),
+            (
+                "only-non-suspending-scope",
+                self.SIMPLE,
+                False,
+            ),
+            (
+                "suspending-scope",
+                self.SUSPENDING_SIMPLE,
+                True,
+            ),
+        ]
+        for name, source, has_cancelling in cases:
+            with self.subTest(case=name):
+                result = self.assert_ok(source, f"end_{name}.c")
+                plan = self.plan(result)
+                coro = result.coro_source
+                co = co_var_of(coro, "task")
+                raw = callback_body(coro, "task")
+                active = active_c_text(raw)
+                self.assertRegex(
+                    raw,
+                    r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+                    "normal callback end must document the ctx_clean_num reset as a comment",
+                )
+                father = re.search(
+                    rf"if\s*\(\s*{re.escape(co)}->father\s*==\s*NULL\s*\)", active
+                )
+                self.assertIsNotNone(father)
+                assert father is not None
+                before = active[: father.start()].rstrip()
+                self.assertNotRegex(
+                    before,
+                    r"ctx_clean_num\s*=\s*0\s*;\s*$",
+                    "callback normal end must not end with an effective ctx_clean_num = 0 store",
+                )
+                _sig, wrapper = wrapper_definition(coro, "task")
+                self.assertRegex(wrapper, r"->ctx_clean_num\s*=\s*0\s*;")
+                if has_cancelling:
+                    # The top-level normal clean exit still restores 0; no store
+                    # exists at the callback end after the clean block.
+                    self.assertEqual(
+                        len(re.findall(
+                            r"(?:[A-Za-z_]\w*\s*->\s*)?ctx_clean_num\s*=\s*0\s*;",
+                            active,
+                        )),
+                        1,
+                        "only the top-level clean normal exit may store ctx_clean_num = 0",
+                    )
+                else:
+                    self.assertNotIn(
+                        "ctx_clean_num", active,
+                        "non-cancellable callback must not reference ctx_clean_num at all",
+                    )
+
+    def test_destroy_skip_optimization_static_contract(self):
+        """Generated contract behind destroy's clean-low15==0 skip optimization.
+
+        A task whose functions have only non-suspending scopes keeps
+        ctx_clean_num = 0 (wrapper init) and its callback never references
+        ctx_clean_num; destroying it when clean low-15 bits are 0 can therefore
+        skip the callback safely.  A cancelling function still exposes the
+        high-bit prologue so destroy must call it while a scope is active.
+        """
+        source = (
+            "_async void no_scope(void)\n"
+            "{\n"
+            "    _await tick();\n"
+            "}\n"
+            "\n"
+            "_async void only_nonsuspending(void)\n"
+            "{\n"
+            "    _scope {\n"
+            "        use(1);\n"
+            "    } _clean {\n"
+            "        use(2);\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "_async void cancellable(void)\n"
+            "{\n"
+            "    _scope {\n"
+            "        _await tick();\n"
+            "    } _clean {\n"
+            "        use(3);\n"
+            "    }\n"
+            "}\n"
+        )
+        result = self.assert_ok(source, "destroy_skip_static.c")
+        for name in ("no_scope", "only_nonsuspending"):
+            with self.subTest(function=name):
+                plan = self.plan(result, name)
+                active_cb = active_c_text(callback_body(result.coro_source, name))
+                self.assertNotIn(
+                    "ctx_clean_num", active_cb,
+                    f"{name} must not expose any clean state; destroy can skip its callback",
+                )
+                self.assertFalse(
+                    any(clean_attr(s, "has_suspend") for s in clean_scopes(plan))
+                )
+                _sig, wrapper = wrapper_definition(result.coro_source, name)
+                self.assertRegex(wrapper, r"->ctx_clean_num\s*=\s*0\s*;")
+                self.assert_callback_end_comment_only(result, plan)
+        cancellable = self.plan(result, "cancellable")
+        self.assertTrue(
+            any(clean_attr(s, "has_suspend") for s in clean_scopes(cancellable))
+        )
+        self.assertIn(
+            "ctx_clean_num & 0x8000",
+            active_c_text(callback_body(result.coro_source, "cancellable")),
+            "a cancellable function must keep its high-bit prologue for destroy cleanup",
+        )
+        self.assert_callback_end_comment_only(result, cancellable)
 
     def test_nested_ids_paths_labels_parents_and_has_suspend(self):
         source = (
@@ -1167,6 +1347,7 @@ class CleanPlanStructureTests(CleanTestCase):
         )
         self.assertEqual(clean_case_numbers(result.coro_source, "task"), [1, 2, 4])
         self.assert_prologue(result, plan)
+        self.assert_callback_end_comment_only(result, plan)
         self.assert_scope_definitions(result, plan)
         self.assert_steps_invariants(result, plan)
         # Scope positions are reported at their own _scope tokens.
@@ -2260,10 +2441,23 @@ class CleanEarlyExitTests(CleanTestCase):
         )
         self.assertIsNotNone(end_region)
         assert end_region is not None
-        self.assertRegex(
+        self.assertNotRegex(
             end_region.group(1),
             rf"{re.escape(co)}->ctx_clean_num\s*=\s*0\s*;",
-            "callback normal end must reset ctx_clean_num to 0",
+            "callback normal end must not contain an effective ctx_clean_num = 0 store "
+            "(round 3: comment-only)",
+        )
+        raw = coro
+        raw_end = re.search(
+            r"_ctxgen_end_task\s*:\s*;(.*?)if\s*\(\s*" + re.escape(co) + r"->father\s*==\s*NULL",
+            raw, re.S,
+        )
+        self.assertIsNotNone(raw_end)
+        assert raw_end is not None
+        self.assertRegex(
+            raw_end.group(1),
+            r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+            "callback normal end must document the ctx_clean_num reset as a comment",
         )
         self.assert_steps_invariants(result, plan)
         labels, violations = label_followed_by(coro)
@@ -3066,8 +3260,9 @@ class CleanEarlyExitTests(CleanTestCase):
         self.assertEqual(len(find_all(active, "clean_no_suspend();")), 2)
         self.assertRegex(
             active,
-            self._inline_regex("clean_no_suspend", "0", "goto _ctxgen_end_task;"),
-            "return inside a non-suspending scope must still inline its clean body",
+            r"\{\s*clean_no_suspend\s*\(\s*\)\s*;\s*\}\s*goto\s+_ctxgen_end_task\s*;",
+            "return inside a non-suspending scope must still inline its clean body; "
+            "with no cancelling scope the callback must not write ctx_clean_num",
         )
         self.assertRegex(
             active,
@@ -3078,8 +3273,16 @@ class CleanEarlyExitTests(CleanTestCase):
         label = clean_attr(scope, "label")
         if label:
             self.assertEqual(label_definition_count(coro, label), 0)
-        self.assertNotRegex(active, r"ctx_clean_num\s*=\s*1\s*;")
+        self.assertNotIn(
+            "ctx_clean_num", active_c_text(callback_body(coro, "task")),
+            "return/cleanup in a function with no has_suspend scope must not reference ctx_clean_num",
+        )
+        self.assertEqual(
+            active.count("ctx_clean_num = 0;"), 1,
+            "only the wrapper initializes ctx_clean_num in a non-cancellable function",
+        )
         self.assert_prologue(result, plan)
+        self.assert_callback_end_comment_only(result, plan)
         self.assert_scope_definitions(result, plan)
         self.assert_steps_invariants(result, plan)
         labels, violations = label_followed_by(coro)
@@ -3113,8 +3316,9 @@ class CleanEarlyExitTests(CleanTestCase):
         self.assertEqual(len(find_all(active, "clean_ns_break();")), 2)
         self.assertRegex(
             active,
-            self._inline_regex("clean_ns_break", "0", f"goto {label};"),
-            "break leaving a non-suspending scope must inline clean then goto the break label",
+            rf"\{{\s*clean_ns_break\s*\(\s*\)\s*;\s*\}}\s*goto\s+{re.escape(label)}\s*;",
+            "break leaving a non-suspending scope must inline clean then goto the break label "
+            "without a ctx_clean_num store (no has_suspend scope exists)",
         )
         self.assertNotRegex(active, r"\bbreak\s*;")
         _open, close = block_span(
@@ -3122,11 +3326,19 @@ class CleanEarlyExitTests(CleanTestCase):
         )
         self.assertGreater(active.find(f"{label}:"), close)
         self.assertLess(active.find(f"{label}:"), active.find("use(1);"))
-        self.assertNotRegex(active, r"ctx_clean_num\s*=\s*1\s*;")
+        self.assertNotIn(
+            "ctx_clean_num", active_c_text(callback_body(coro, "task")),
+            "non-cancellable callback must not reference ctx_clean_num",
+        )
+        self.assertEqual(
+            active.count("ctx_clean_num = 0;"), 1,
+            "only the wrapper initializes ctx_clean_num in a non-cancellable function",
+        )
         clean_label = clean_attr(clean_scopes(plan)[0], "label")
         if clean_label:
             self.assertEqual(label_definition_count(coro, clean_label), 0)
         self.assert_prologue(result, plan)
+        self.assert_callback_end_comment_only(result, plan)
         self.assert_scope_definitions(result, plan)
         self.assert_steps_invariants(result, plan)
 
@@ -3709,6 +3921,12 @@ class CleanCommentAndStringTests(CleanTestCase):
             "a scope with only comment/string suspension words is non-suspending",
         )
         self.assertEqual(label_definition_count(result.coro_source, "_ctxgen_clean_task_1"), 0)
+        self.assert_prologue(result, plan)
+        self.assert_callback_end_comment_only(result, plan)
+        self.assertNotIn(
+            "ctx_clean_num", active_c_text(callback_body(result.coro_source, "task")),
+            "comment-only suspension words must not make the callback emit clean state",
+        )
 
     def test_clean_strings_and_chars_are_not_rewritten(self):
         source = (

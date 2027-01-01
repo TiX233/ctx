@@ -95,6 +95,8 @@ _async void task_destoryer(void){
     // 在 task2 进入第一个 scope 的时候 kill，观察是否会额外执行后续无关 clean
     _await delay_ticks(500);
     printf("===kill task2===\n");
+    // 需要先暂停再 kill
+    ctx_coro_pause(&task2_obj);
     ctx_coro_destroy(&task2_obj);
     _yield();
 
@@ -105,6 +107,8 @@ _async void task_destoryer(void){
     // 此时 task3 还持有互斥锁
     printf("  peek mutex: %d\n", mutex_bus.flag_is_locked);
     printf("===kill task3===\n");
+    // 需要先暂停再 kill
+    ctx_coro_pause(task3_obj_ptr);
     ctx_coro_destroy(task3_obj_ptr);
     task3_obj_ptr = NULL;
     // 观察 clean 后 mutex 是否被释放

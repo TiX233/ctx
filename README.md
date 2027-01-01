@@ -107,7 +107,7 @@ python co_trans.py -L coro_list.txt
 
 输出约定：`.coro`/`.coro.h` 只保留 async 函数体（`_cocb_`）内的源码注释；文件顶部、普通函数/main、async 签名等函数体之外的源注释不会复制，翻译器自身的元数据/模板注释保留。变量提升按 CFG 判断地址是否真正跨挂起：仅在最后一次挂起之后取地址、纯取地址值写入此后从未读取的局部（如 input7 的 `int a = &flag;`）、或丢弃裸 `&x;` 语句不会误提升；地址存入后续会被读取的局部或传给函数/await 实参时仍保守提升。详见 [注意事项](docs/注意事项.md) 与安全文档。
 
-**任务安全取消**：ctx 2.0 与新版 `ctx/co_trans.py` 支持在 `_async` 函数中用 `_scope { ... } _clean { ... }` 声明资源作用域与同步清理块；正常结束时顺序清理，`ctx_coro_destroy` 销毁任务链时按子→父、内→外执行所有活动 clean。scope 内 `return`、跨 scope 的 `break`/`continue`/`goto` 也会执行对应 clean。规则、支持边界、已验证结果以及待讨论的运行时问题（异步获取资源到进入 scope 之间的 ready 窗口、同 topic 派发中销毁、多核 destroy 等）见 [任务安全取消实现说明](docs/任务安全取消_实现说明.md)；示例见 [examples/clean_cmake_win](examples/clean_cmake_win/README.md)。旧翻译器/旧生成物不支持该取消机制，链上所有任务都需用新翻译器重新生成。
+**任务安全取消**：ctx 2.0 与新版 `ctx/co_trans.py` 支持在 `_async` 函数中用 `_scope { ... } _clean { ... }` 声明资源作用域与同步清理块；正常结束时顺序清理，销毁任务链时按子→父、内→外执行所有活动 clean。**调用 `ctx_coro_destroy` 前必须先 `ctx_coro_pause`**（暂停整链）；destroy 不再摘队列/订阅，且仅对 `ctx_clean_num` 低 15 位非 0 的节点进入 callback，无活动 clean 的任务直接释放。无 `has_suspend` scope 的函数不生成 clean 头部；scope 内 `return`、跨 scope 的 `break`/`continue`/`goto` 仍执行对应 clean。多核 destroy 为实验实现（编译时 `#warning`），调用者必须等链上 callback 退出。**升级时必须同时更新 `ctx/ctx.c`、`ctx/ctx.h` 及链上全部生成物，并给所有 destroy 调用点补上 pause：新优化生成物不能搭配旧 runtime（旧 destroy 会无条件进入 callback，取消时可能执行业务代码）；只升级 runtime 而不改调用点也会破坏契约。** 规则、支持边界、兼容矩阵与设计取舍（异步获取→进入 scope 的 ready 窗口、同 topic 派发中销毁、多核风险等）见 [任务安全取消实现说明](docs/任务安全取消_实现说明.md) 与 [多核注意事项](docs/多核注意事项.md)；示例见 [examples/clean_cmake_win](examples/clean_cmake_win/README.md)。
 
 新翻译器采用“明确支持子集 + 无法安全处理就报错”的策略：遇到不支持或无法证明安全的写法会报错并且不写出半成品；默认模式下翻译阶段失败会把输出替换为带诊断的 `#error` 毒化文件，而不是静默漏翻、生成错误状态机或留下可被误编译的旧产物。支持的语法范围、安全保证、限制和迁移差异见 [docs/翻译脚本安全与验证.md](./docs/翻译脚本安全与验证.md)。
 

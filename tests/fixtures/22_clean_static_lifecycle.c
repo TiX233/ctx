@@ -1,17 +1,22 @@
 /*
  * 22_clean_static_lifecycle.c - static-object lifecycle edge cases.
  *
+ * Contract: ctx_coro_pause() must precede ctx_coro_destroy() (destroy no longer
+ * detaches scheduling), including repeated destroy calls.
+ *
  * Covers:
- *   - destroying a never-started static object (callback == NULL, no task-table
- *     entry): ctx_coro_destroy() must be a safe no-op, leave the object/links
- *     untouched and not run any cleanup;
+ *   - pausing/destroying a never-started static object (callback == NULL, no
+ *     task-table entry): both are safe no-ops, leave the object/links untouched
+ *     and do not run any cleanup or count a cleanup step;
  *   - a static root that completes normally (its clean runs once, ctx_clean_num
- *     resets to 0), then destroy(&obj): the already-completed task must not run
- *     its clean a second time, the static frame must remain intact, and the
- *     task-table record must be removed (live_static 0);
- *   - repeating destroy(&obj) on the now-forgotten static root: no crash, no
- *     double free, no additional clean execution; root's father/son links are
- *     cleared after destruction and the static storage stays readable.
+ *     resets to 0), then pause/destroy(&obj): the low clean bits are 0, so the
+ *     cleanup callback is skipped (no high bit set, no cleanup step), the
+ *     static frame remains intact, and the task-table record is removed
+ *     (live_static 0);
+ *   - repeating pause/destroy(&obj) on the now-forgotten static root: pause is
+ *     a safe no-op for an untracked object, destroy skips the callback (low
+ *     clean bits 0), no crash, no double free, no additional clean execution;
+ *     links stay NULL and the static storage remains readable.
  *
  * Self-checking: exit 0 + "PASS 22_clean_static_lifecycle".
  */
@@ -34,6 +39,9 @@ static int g_uninit_clean;
 static int g_completed_clean;
 static int g_completed_done;
 static int g_completed_value;
+static int g_steps_after_completion;
+static int g_steps_after_destroy1;
+static int g_steps_after_destroy2;
 
 _async void never_started_task(int id)
 {
@@ -76,10 +84,14 @@ int main(void)
     g_completed_clean = 0;
     g_completed_done = 0;
     g_completed_value = 0;
+    g_steps_after_completion = 0;
+    g_steps_after_destroy1 = 0;
+    g_steps_after_destroy2 = 0;
 
     /* 1. Never-started static object: no callback, no task record. */
     uninit_frame = g_never_started.prv_data;
     CHECK(uninit_frame != NULL);
+    ctx_coro_pause(&g_never_started);
     ctx_coro_destroy(&g_never_started);
     CHECK(g_uninit_clean == 0);
     CHECK(ctx_test_coro_clean_num(&g_never_started) == 0);
@@ -112,23 +124,32 @@ int main(void)
     CHECK(s.alloc_obj == 0 && s.free_obj == 0);
     CHECK(s.alloc_data == 0 && s.free_data == 0);
     CHECK(s.errors == 0);
+    g_steps_after_completion = (int)s.steps;
 
-    /* 3. Destroy completed static root; clean must NOT run again. */
+    /* 3. Pause/destroy completed static root. Low clean bits are 0, so the
+     *    callback is skipped: no cleanup step, no clean rerun, no high bit. */
+    ctx_coro_pause(&g_completed_obj);
     ctx_coro_destroy(&g_completed_obj);
+    g_steps_after_destroy1 = (int)ctx_test_get_stats().steps;
     CHECK(g_completed_clean == 1);
     CHECK(g_completed_done == 1);
     CHECK(g_completed_value == 12);
     CHECK(g_completed_obj.prv_data == completed_frame);
     CHECK(g_completed_obj.father == NULL);
     CHECK(g_completed_obj.son == NULL);
+    CHECK(ctx_test_coro_clean_num(&g_completed_obj) == 0);
     s = ctx_test_get_stats();
     CHECK(s.live_static == 0); /* task-table entry removed */
     CHECK(s.live_dynamic == 0);
     CHECK(s.alloc_obj == 0 && s.free_obj == 0);
     CHECK(s.errors == 0);
+    CHECK(g_steps_after_destroy1 == g_steps_after_completion);
 
-    /* 4. Repeated destroy of the forgotten static root: safe, no clean rerun. */
+    /* 4. Repeated pause/destroy of the forgotten static root: safe, no clean
+     *    rerun and no cleanup step. */
+    ctx_coro_pause(&g_completed_obj);
     ctx_coro_destroy(&g_completed_obj);
+    g_steps_after_destroy2 = (int)ctx_test_get_stats().steps;
     CHECK(g_completed_clean == 1);
     CHECK(g_completed_obj.prv_data == completed_frame);
     CHECK(g_completed_obj.father == NULL);
@@ -138,6 +159,7 @@ int main(void)
     CHECK(s.live_dynamic == 0);
     CHECK(s.alloc_obj == 0 && s.free_obj == 0);
     CHECK(s.errors == 0);
+    CHECK(g_steps_after_destroy2 == g_steps_after_completion);
 
     printf("PASS 22_clean_static_lifecycle\n");
     return 0;

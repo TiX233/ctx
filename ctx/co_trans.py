@@ -185,9 +185,16 @@ async 函数体内语句：
   文本不算使用）；所有生成标签都确有引用；switch 的 case/default 前统一补
   `/* fall through */` 注释避免 `-Wimplicit-fallthrough`；static async 的 callback
   顶部补 `(void)<func>;` 保持原 static 函数体“已使用”避免 `-Wunused-function`。
-* 取消状态机（所有 async 函数，含无 `_scope`）：callback 开头（step switch 之前）生成
-  clean 检查前缀；wrapper 在 `co->step = 0;` 后初始化 `co->ctx_clean_num = 0;`；callback
-  正常结束路径（end 标签后、`if(co->father == NULL)` 之前）复位 `co->ctx_clean_num = 0;`。
+* 取消状态机（仅当函数至少含一个 `has_suspend=true` scope）：callback 开头（step switch
+  之前）生成 high-bit switch 检查前缀；无 `has_suspend` scope 的函数（无 scope 或仅无挂起
+  scope）**完全不生成 clean 头部**（无 `if(high){return 0;}`、无 clean switch），生成器
+  在 callback 中不引用/写入 `ctx_clean_num`（用户代码仍可合法读取公开字段）；其早退仅
+  内联 clean 体、不写冗余状态。wrapper 在
+  `co->step = 0;` 后仍初始化 `co->ctx_clean_num = 0;`。callback 正常结束不再生成有效
+  `co->ctx_clean_num = 0;`，改为与 step 复位同风格的注释行
+  `// co->ctx_clean_num = 0; // 复位清理状态`（所有 async 函数保留该注释；词法器跳过
+  注释，不是有效代码/引用）；正常退出状态由各 scope 正常出口与 return/break/continue/
+  goto 的内联清理恢复。
 * 源注释处理：仅 async 函数体（`{...}` 内）的源注释保留——`render` 直接复制表达式源码
   切片（token 之间/行尾注释），`_flush_comments_before` 按 token 间隙输出语句前/后与
   块内独立注释，多行注释保留原文。函数体之外（文件顶、普通函数/main、函数签名、函数
@@ -204,8 +211,11 @@ async 函数体内语句：
   一一对应且从 1 连续、标签唯一且无未使用标签、提升字段存在且引用均为帧访问、
   头文件保护宏合法、`#line` 合法且转义安全、符号无冲突；clean 取消前缀位于所有 callback
   step switch 之前、has_suspend scope 的 case/id 赋值/clean label/末尾分支、非取消 scope
-  无 label/case/id 赋值、wrapper/正常结束复位、生成标签（step/end/clean/break/continue）
-  唯一且引用闭合；失败报 E4001 且不写正常输出（翻译阶段失败默认写毒化输出）。
+  无 label/case/id 赋值、wrapper 初始化保留、生成标签（step/end/clean/break/continue）
+  唯一且引用闭合；自检要求 cancellable 函数保留 prologue，非 cancellable 函数 callback
+  不生成 `co->ctx_clean_num` 引用/写入（允许用户代码读取公开字段），wrapper 初始化保留，
+  结尾无有效 store 且存在复位清理注释行；失败报 E4001 且不写正常输出（翻译阶段失败默认
+  写毒化输出）。
   自检失败绝不留下输出。
 
 任务安全取消 `_scope { ... } _clean { ... }`（task-16）：
@@ -219,7 +229,9 @@ async 函数体内语句：
   `_await/_await_static/_yield`，含嵌套 scope；向上闭包：父 scope 也为 true）。无挂起
   scope 活跃期间任务不可能被挂起/销毁：不写 `ctx_clean_num`、不生成 label/prologue case/
   high-bit 末尾逻辑，但保留 `_scope { ... } _clean { ... }` 正常形态，正常 fallthrough 与
-  早退仍执行其 clean 体（早退时内联）。
+  早退仍执行其 clean 体（早退时内联）。若整个函数没有任何 has_suspend scope（无 scope 或
+  仅无挂起 scope），callback 完全不生成 clean 头部，生成器也不引用/写入 `ctx_clean_num`
+  （用户代码中的字段读取原样保留）。
 * 正常路径：进入 has_suspend scope body 首部写 `co->ctx_clean_num = <id>;`；fallthrough
   进入 `_clean { <label>: ; ... clean 体 ... }`；clean 末尾：
   - 非顶层：`if(co->ctx_clean_num & 0x8000) goto <parent_label>; else co->ctx_clean_num =
@@ -227,22 +239,25 @@ async 函数体内语句：
   - 顶层：`if(co->ctx_clean_num & 0x8000){ co->ctx_clean_num = 0x8000; return 0; } else
     co->ctx_clean_num = 0;`
   无挂起 scope 正常结束不改变 `ctx_clean_num`。
-* callback 前缀（所有 async 函数，`(void)_ctxgen_priv;` 之后、step switch 之前）：有
-  has_suspend scope 时 `if(co->ctx_clean_num & 0x8000){ switch(co->ctx_clean_num &
-  0x7FFF){ case <id>: goto <label>; ... default: return 0; } }`；否则
-  `if(co->ctx_clean_num & 0x8000){ return 0; }`。ctx_clean_num 因此永不指向无 case 的
-  scope。label=`_ctxgen_clean_<func>_<path>`，id 按源码先序 1..N，path 为嵌套路径
+* callback 前缀（仅 cancellable 函数，`(void)_ctxgen_priv;` 之后、step switch 之前）：
+  `if(co->ctx_clean_num & 0x8000){ switch(co->ctx_clean_num & 0x7FFF){ case <id>: goto
+  <label>; ... default: return 0; } }`。ctx_clean_num 因此永不指向无 case 的 scope。
+  无 has_suspend scope 的函数完全不生成该头部（既无 switch 也无 `if(high){ return 0; }`）；
+  生成器也不经回调形参访问 `ctx_clean_num`（用户代码读取公开字段不受影响）。
+  label=`_ctxgen_clean_<func>_<path>`，id 按源码先序 1..N，path 为嵌套路径
   （1、1_1、1_2、2、2_1…），parent_id 为直接外层 scope id（顶层 0）；N 上限
   `MAX_CLEAN_SCOPES = 0x7FFF`（超出 E3015）。`CleanScopeInfo` 加入公共 API（id/path/
   label/line/column/parent_id/has_suspend/forced_promoted）；非取消 scope 的 label 字段仍
   记录但不在生成物发射。
 * 完整 finally 早退：return（非 void 先写 `_coretval_`，void 无；仅当有活动 scope 时做
   清理）→ 内联所有活动 scope（含非取消 scope）clean 体（内→外，每个独立 `{ ... }`）→
-  `ctx_clean_num = 0;` → 正常结束路径 `goto end`。跨出 scope 的 break/continue → 内联
-  被退出 scope clean（内→外）→ 恢复目标层最近的活动 has_suspend scope id（无则 0）→
+  cancellable 函数再写 `ctx_clean_num = 0;`（非 cancellable 函数状态恒 0，不写冗余状态）
+  → 正常结束路径 `goto end`。跨出 scope 的 break/continue → 内联被退出 scope clean
+  （内→外）→ cancellable 函数恢复目标层最近活动 has_suspend scope id（无则 0）→
   `goto _ctxgen_break_<func>_<n>;` / `goto _ctxgen_continue_<func>_<n>;`；离开当前 scope
-  层级的 goto → 内联被退出 clean → 恢复目标层最近 has_suspend id/0 → 用户标签；同层
-  goto 与不跨 scope 的 break/continue 保持原样。
+  层级的 goto → 内联被退出 clean → cancellable 函数恢复目标层最近 has_suspend id/0 →
+  用户标签；同层 goto 与不跨 scope 的 break/continue 保持原样。`_scope/_clean` 正常块
+  结尾的状态恢复逻辑不变。
   **注意**：`ctx.h` 中 `_scope` 展开为 `do`，字面 break/continue 会被 do-while 捕获，因此
   只有跨出至少一层 scope 的 break/continue 改写为生成 goto 标签（目标 loop/switch 共用
   稳定序号 n；break 标签在目标闭花括号之后，continue 标签在目标循环体末尾、闭花括号
@@ -5860,6 +5875,9 @@ class _FunctionEmitter:
         self.comment_cursor = 0
         self.rendered_spans: List[Tuple[int, int]] = []
         self.clean_scopes: List[CleanScopeInfo] = list(self.plan.clean_scopes)
+        # 函数是否参与取消状态机：至少一个 has_suspend scope。非 cancellable 函数的
+        # callback 完全不引用 ctx_clean_num（无 clean 头部、结尾仅注释、早退不写冗余状态）。
+        self.cancellable = any(s.has_suspend for s in self.clean_scopes)
         self.scope_by_id: Dict[int, CleanScopeInfo] = {
             s.id: s for s in self.clean_scopes
         }
@@ -6062,9 +6080,10 @@ class _FunctionEmitter:
             if depth < len(self.clean_stack):
                 for scope in reversed(self.clean_stack[depth:]):
                     self._emit_inline_clean(scope, indent)
-                self._emit_raw(
-                    ind + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
-                )
+                if self.cancellable:
+                    self._emit_raw(
+                        ind + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
+                    )
             self._emit_raw(ind + f"goto {name};")
             return
         if isinstance(stmt, ReturnStmt):
@@ -6075,7 +6094,8 @@ class _FunctionEmitter:
             if self.clean_stack:
                 for scope in reversed(self.clean_stack):
                     self._emit_inline_clean(scope, indent)
-                self._emit_raw(ind + f"{self.co}->{CLEAN_FIELD} = 0;")
+                if self.cancellable:
+                    self._emit_raw(ind + f"{self.co}->{CLEAN_FIELD} = 0;")
             self._emit_raw(ind + f"goto {self.end_label};")
             return
         raise RuntimeError(f"内部错误：无法生成语句 {type(stmt).__name__}")
@@ -6135,9 +6155,10 @@ class _FunctionEmitter:
             return
         for scope in reversed(self.clean_stack[depth:]):
             self._emit_inline_clean(scope, indent)
-        self._emit_raw(
-            self._ind(indent) + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
-        )
+        if self.cancellable:
+            self._emit_raw(
+                self._ind(indent) + f"{self.co}->{CLEAN_FIELD} = {self._active_clean_id(depth)};"
+            )
         label = target["break_label"] if kind == "break" else target["continue_label"]
         if label is None:
             raise RuntimeError("内部错误：跨 scope 的 break/continue 缺少生成目标标签")
@@ -6494,20 +6515,19 @@ class _FunctionEmitter:
         # `_ctxgen_priv` 文本不能充当使用（否则自检会报缺少 (void)）。
         if not self.priv_used:
             lines.append(f"    (void){self.priv};")
-        # clean 取消检查前缀：必须在任何用户代码与 step switch 之前（所有 async 函数）。
-        lines.append("")
+        # clean 取消检查前缀：仅当函数至少含一个 has_suspend scope 时生成，且必须在
+        # 任何用户代码与 step switch 之前。无 has_suspend scope 的函数（无 scope 或仅
+        # 无挂起 scope）完全不生成 clean 头部，生成器也不在 callback 中经 co 访问
+        # ctx_clean_num（用户代码读取公开字段不受影响）。
         cancellable_scopes = [s for s in self.clean_scopes if s.has_suspend]
         if cancellable_scopes:
+            lines.append("")
             lines.append(f"    if({self.co}->{CLEAN_FIELD} & 0x8000){{")
             lines.append(f"        switch({self.co}->{CLEAN_FIELD} & 0x7FFF){{")
             for scope in cancellable_scopes:
                 lines.append(f"            case {scope.id}: goto {scope.label};")
             lines.append("            default: return 0;")
             lines.append("        }")
-            lines.append("    }")
-        else:
-            lines.append(f"    if({self.co}->{CLEAN_FIELD} & 0x8000){{")
-            lines.append("        return 0;")
             lines.append("    }")
         if self.plan.suspension_count > 0:
             lines.append("")
@@ -6521,8 +6541,10 @@ class _FunctionEmitter:
         lines.extend(self.body_lines)
         if self.fp.has_user_return:
             lines.append(f"{self.end_label}: ;")
-        # callback 正常结束路径复位 clean 状态（避免已完成子任务在父恢复前被 destroy 误入旧 clean）。
-        lines.append(f"    {self.co}->{CLEAN_FIELD} = 0;")
+        # callback 正常结束不再生成有效 clean 状态写回（与 step 复位一样仅保留注释）：
+        # 清理状态由各 scope 正常出口与早退内联清理恢复；wrapper 仍初始化
+        # ctx_clean_num = 0。注释行不是有效代码（词法器跳过注释，自检不视为引用）。
+        lines.append(f"    // {self.co}->{CLEAN_FIELD} = 0; // 复位清理状态")
         lines.append("    // co->step = 0; // 复位状态机")
         lines.append(f"    if({self.co}->father == NULL){{ // 没有父协程则自己 free 自己")
         lines.append(f"        ctx_mem_data_free({self.co}->prv_data);")
@@ -7352,7 +7374,6 @@ def _self_check(
         step_switch_idx = find_seq(
             body, ["switch", "(", co_name, "->", "step", ")", "{"]
         )
-        prologue_ok = False
         if cancellable:
             prefix = [
                 "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")", "{",
@@ -7362,7 +7383,6 @@ def _self_check(
             if pidx < 0:
                 fail(f"{name}: 缺少 clean 取消前缀（if(high) switch(ctx_clean_num & 0x7FFF)）")
             else:
-                prologue_ok = True
                 if step_switch_idx >= 0 and pidx > step_switch_idx:
                     fail(f"{name}: clean 取消前缀位于 step switch 之后")
                 k = pidx + len(prefix)
@@ -7382,21 +7402,25 @@ def _self_check(
                     ) >= 0:
                         fail(f"{name}: 非取消 scope id={sc.id} 不应出现在 clean prologue case 中")
         else:
-            pat = [
-                "if", "(", co_name, "->", CLEAN_FIELD, "&", "0x8000", ")", "{",
-                "return", "0", ";", "}",
+            # 非 cancellable（无 scope 或仅无挂起 scope）：生成器不得在 callback 中生成
+            # 对 ctx_clean_num 的访问/写入（prologue、结尾 store、早退冗余复位均不得生成）。
+            # 注意：用户代码可以合法读取公开字段（如 target->ctx_clean_num）；用户源若出现
+            # co/father 标识符，生成器已改用 _ctxgen_co/_ctxgen_father，因此
+            # [co_name, ->, CLEAN_FIELD] 只可能来自生成器（注释也不算 token）。
+            generated_clean_refs = [
+                i for i in range(len(body) - 2)
+                if body[i].text == co_name
+                and body[i + 1].text == "->"
+                and body[i + 2].text == CLEAN_FIELD
             ]
-            pidx = find_seq(body, pat)
-            if pidx < 0:
-                fail(f"{name}: 缺少无挂起 scope 函数的 clean 取消前缀 if(high){{ return 0; }}")
-            else:
-                prologue_ok = True
-                if step_switch_idx >= 0 and pidx > step_switch_idx:
-                    fail(f"{name}: clean 取消前缀位于 step switch 之后")
-            if find_seq(
-                body, ["switch", "(", co_name, "->", CLEAN_FIELD, "&", "0x7FFF", ")"], 0
-            ) >= 0:
-                fail(f"{name}: 无可取消 scope 却生成了 clean prologue switch")
+            if generated_clean_refs:
+                first_ref = body[generated_clean_refs[0]]
+                fail(
+                    f"{name}: 无 has_suspend scope 的 callback 不应生成 "
+                    f"{co_name}->{CLEAN_FIELD} 引用"
+                    f"（prologue/结尾 store/早退复位；出现 {len(generated_clean_refs)} 次，"
+                    f"首次行 {first_ref.line}）"
+                )
 
         scope_tok_count = sum(1 for t in body if t.kind == "IDENT" and t.text == "_scope")
         clean_tok_count = sum(1 for t in body if t.kind == "IDENT" and t.text == "_clean")
@@ -7503,17 +7527,23 @@ def _self_check(
             wrapper_body, [co_name, "->", CLEAN_FIELD, "=", "0", ";"]
         ) < 0:
             fail(f"{name}: wrapper 缺少 {co_name}->{CLEAN_FIELD} = 0 初始化")
-        # callback 正常结束路径复位 ctx_clean_num = 0（位于 end 标签后、father 收尾前）
+        # callback 正常结束不再生成有效 ctx_clean_num = 0（A5：仅保留注释行，与 step 复位
+        # 注释同风格）；仍保留 father 收尾段检查，并核对结尾注释确实存在。
         footer_idx = find_seq(
             body, ["if", "(", co_name, "->", "father", "==", "NULL", ")", "{"]
         )
         reset_pat = [co_name, "->", CLEAN_FIELD, "=", "0", ";"]
         if footer_idx < 0:
             fail(f"{name}: callback 缺少正常结束 father 收尾段")
-        elif footer_idx < len(reset_pat) or [
-            t.text for t in body[footer_idx - len(reset_pat):footer_idx]
-        ] != reset_pat:
-            fail(f"{name}: callback 正常结束前缺少 ctx_clean_num = 0 复位")
+        else:
+            if footer_idx >= len(reset_pat) and [
+                t.text for t in body[footer_idx - len(reset_pat):footer_idx]
+            ] == reset_pat:
+                fail(f"{name}: callback 正常结束仍生成有效 ctx_clean_num = 0（应仅注释）")
+            footer_comment = f"// {co_name}->{CLEAN_FIELD} = 0; // 复位清理状态"
+            footer_pos = body[footer_idx].start
+            if footer_comment not in coro_source[max(0, footer_pos - 500):footer_pos]:
+                fail(f"{name}: callback 结尾缺少复位清理状态注释行（{footer_comment}）")
 
         # --line：每个 callback 至少一条 #line
         if enable_line:

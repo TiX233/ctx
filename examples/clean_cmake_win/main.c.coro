@@ -100,7 +100,7 @@ _ctxgen_label_data_send_3: ;
         /* END: 检测到 _yield 关键字，替换 */
     }
     // 也可以不调用，只是能让其他等待锁的任务尽快执行而已
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -308,7 +308,7 @@ _ctxgen_label_task_normal_3: ;
         }else co->ctx_clean_num = 0;
     }
     printf("Task %d over\n", _ctxgen_priv->task_id);
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -389,7 +389,7 @@ struct coro_stu* _co_task_normal(struct coro_stu *father, struct coro_stu *co, i
  * 函数名称: task_destoryer
  * 返回类型: void
  * 起始行号: 85
- * 终止行号: 112
+ * 终止行号: 116
  * 
  * 参数: 
  *       (无)
@@ -400,8 +400,8 @@ struct coro_stu* _co_task_normal(struct coro_stu *father, struct coro_stu *co, i
  * 挂起点: 
  *       step 1: await delay_ticks @ line 92 receiver=(无接收者)
  *       step 2: await delay_ticks @ line 96 receiver=(无接收者)
- *       step 3: _yield() @ line 99
- *       step 4: await delay_ticks @ line 104 receiver=(无接收者)
+ *       step 3: _yield() @ line 101
+ *       step 4: await delay_ticks @ line 106 receiver=(无接收者)
  * 
  * 清理点: 
  *       (无)
@@ -410,10 +410,6 @@ struct coro_stu* _co_task_normal(struct coro_stu *father, struct coro_stu *co, i
 uint8_t _cocb_task_destoryer(struct coro_stu *co) {
     struct _coval_task_destoryer *_ctxgen_priv = (struct _coval_task_destoryer *)co->prv_data;
     (void)_ctxgen_priv;
-
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_task_destoryer_1;
@@ -464,6 +460,8 @@ _ctxgen_label_task_destoryer_2: ;
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
     printf("===kill task2===\n");
+    // 需要先暂停再 kill
+    ctx_coro_pause(&task2_obj);
     ctx_coro_destroy(&task2_obj);
     /* BEGIN: 检测到 _yield 关键字，替换 */
     co->step = 3;
@@ -494,11 +492,13 @@ _ctxgen_label_task_destoryer_4: ;
     // 此时 task3 还持有互斥锁
     printf("  peek mutex: %d\n", mutex_bus.flag_is_locked);
     printf("===kill task3===\n");
+    // 需要先暂停再 kill
+    ctx_coro_pause(task3_obj_ptr);
     ctx_coro_destroy(task3_obj_ptr);
     task3_obj_ptr = NULL;
     // 观察 clean 后 mutex 是否被释放
     printf("  peek mutex: %d\n", mutex_bus.flag_is_locked);
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);

@@ -36,9 +36,11 @@ clock time.  The Keil sources need the STM32 HAL/CMSIS toolchain and are
 therefore only translated and structurally checked.
 
 The clean example is checked for its ``_scope``/``_clean`` state machine too:
-prologue on every callback (including the scope-free task_destoryer), case id
-mapping to the scope's own nested-path label, wrapper/end resets, and strict
-compile-only against the real ctx/mutex/ltx headers.
+the has_suspend functions ``data_send``/``task_normal`` keep the clean prologue
+and own nested-path case labels, the scope-free ``task_destoryer`` has no clean
+prologue and never references ``ctx_clean_num`` in its callback, wrappers still
+initialize ``ctx_clean_num = 0``, callback-end resets are comment-only, and
+strict compile-only runs against the real ctx/mutex/ltx headers.
 
 One extra lightweight integration regression covers ``ctx/coro_build.py``:
 the two Keil sources and ``coro_list.txt`` are copied into a temporary
@@ -470,7 +472,7 @@ class ExampleTranslationTests(unittest.TestCase):
             _coro, _header, _header_text, coro_text = self._translate(example, workspace)
             active = _strip_c_non_code(coro_text)
 
-            def callback(fn: str) -> str:
+            def callback_raw(fn: str) -> str:
                 match = re.search(
                     rf"uint8_t\s+_cocb_{re.escape(fn)}\s*\([^)]*\)\s*\{{(.*?)\n\}}",
                     coro_text,
@@ -478,10 +480,14 @@ class ExampleTranslationTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(match, msg=f"missing _cocb_{fn}")
                 assert match is not None
-                return _strip_c_non_code(match.group(1))
+                return match.group(1)
 
-            # Every callback has the clean high-bit guard before its step switch.
-            for fn in ("data_send", "task_normal", "task_destoryer"):
+            def callback(fn: str) -> str:
+                return _strip_c_non_code(callback_raw(fn))
+
+            # Only functions with a has_suspend scope keep the clean high-bit
+            # guard; data_send and task_normal have suspending scopes.
+            for fn in ("data_send", "task_normal"):
                 with self.subTest(function=fn):
                     body = callback(fn)
                     highbit = re.search(
@@ -490,26 +496,35 @@ class ExampleTranslationTests(unittest.TestCase):
                     self.assertIsNotNone(highbit, msg=f"_cocb_{fn} lacks the clean prologue")
                     assert highbit is not None
                     step_switch = re.search(r"switch\s*\(\s*co->step\s*\)", body)
-                    if fn != "task_destoryer":
-                        self.assertIsNotNone(step_switch, msg=f"_cocb_{fn} lacks the step switch")
+                    self.assertIsNotNone(step_switch, msg=f"_cocb_{fn} lacks the step switch")
                     if step_switch is not None:
                         self.assertLess(
                             highbit.start(), step_switch.start(),
                             msg=f"_cocb_{fn}: clean prologue must precede the step switch",
                         )
 
-            # task_destoryer has no _scope and must only return 0 on cancellation.
+            # task_destoryer has no _scope: round 3 omits any clean prologue and
+            # the callback must not reference ctx_clean_num at all.  The wrapper
+            # still initializes ctx_clean_num = 0.
             destoryer = callback("task_destoryer")
-            self.assertRegex(
-                destoryer,
-                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*return\s+0\s*;\s*\}",
-                msg="task_destoryer has no scope but still needs its clean prefix",
+            destoryer_raw = callback_raw("task_destoryer")
+            self.assertNotIn(
+                "ctx_clean_num", destoryer,
+                msg="task_destoryer has no scope; its callback must not reference ctx_clean_num "
+                    "(no clean prologue/header at all)",
             )
+            self.assertNotIn("0x8000", destoryer,
+                             msg="task_destoryer must not emit the old `if(high){return 0;}` prologue")
             self.assertNotIn("_ctxgen_clean_task_destoryer_", active)
             self.assertNotRegex(
                 destoryer,
                 r"ctx_clean_num\s*&\s*0x7FFF",
                 msg="a scope-free callback must not emit a clean case switch",
+            )
+            self.assertRegex(
+                destoryer_raw,
+                r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+                msg="task_destoryer callback end must document the reset as a comment",
             )
 
             # data_send: one top-level scope, id 1 -> path 1.
@@ -586,6 +601,16 @@ class ExampleTranslationTests(unittest.TestCase):
             self.assertNotIn("task_wait_events", coro_text)
             self.assertNotIn("events_test", coro_text)
 
+            # Callback-end ctx_clean_num reset is comment-only for every function.
+            for fn in ("data_send", "task_normal", "task_destoryer"):
+                with self.subTest(function=fn, end_comment=True):
+                    raw_cb = callback_raw(fn)
+                    self.assertRegex(
+                        raw_cb,
+                        r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+                        msg=f"_cocb_{fn} normal end must document ctx_clean_num reset as a comment",
+                    )
+
     def test_clean_example_committed_outputs_are_regenerated(self) -> None:
         """The checked-in clean example outputs must contain the new cancellation state machine."""
         coro_path = CLEAN_DIR / "main.c.coro"
@@ -609,11 +634,46 @@ class ExampleTranslationTests(unittest.TestCase):
                 )
         self.assertIn("ctx_clean_num & 0x7FFF", coro,
                       msg="committed clean output lacks the cancellation switch")
-        self.assertRegex(
-            coro,
-            r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)\s*\{\s*return\s+0\s*;\s*\}",
-            msg="committed clean output lacks the scope-free task_destoryer prefix",
-        )
+        def committed_callback(fn: str) -> tuple[str, str]:
+            match = re.search(
+                rf"uint8_t\s+_cocb_{re.escape(fn)}\s*\([^)]*\)\s*\{{(.*?)\n\}}",
+                coro,
+                re.S,
+            )
+            self.assertIsNotNone(match, msg=f"committed output lacks _cocb_{fn}")
+            assert match is not None
+            raw = match.group(1)
+            return raw, _strip_c_non_code(raw)
+
+        # task_destoryer has no scope: no clean prologue and no ctx_clean_num
+        # reference in the callback; its wrapper still initializes the field.
+        dest_raw, dest_body = committed_callback("task_destoryer")
+        self.assertNotIn("ctx_clean_num", dest_body,
+                         msg="committed task_destoryer callback still has a clean prologue/state")
+        self.assertNotIn("0x8000", dest_body)
+        self.assertNotIn("_ctxgen_clean_task_destoryer_", coro)
+        self.assertRegex(dest_raw, r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+                         msg="committed task_destoryer callback end must be a comment-only reset")
+        for fn in ("data_send", "task_normal"):
+            raw_cb, body = committed_callback(fn)
+            self.assertRegex(
+                body,
+                r"if\s*\(\s*co->ctx_clean_num\s*&\s*0x8000\s*\)",
+                msg=f"committed {fn} must keep the cancelling-clean prologue",
+            )
+            self.assertRegex(raw_cb, r"//[^\n]*ctx_clean_num\s*=\s*0\s*;",
+                             msg=f"committed {fn} callback end must be a comment-only reset")
+        for fn in ("data_send", "task_normal", "task_destoryer"):
+            wrapper = re.search(
+                rf"struct\s+coro_stu\s*\*\s*_co_{re.escape(fn)}\s*\([^)]*\)\s*\{{(.*?)\n\}}",
+                coro,
+                re.S,
+            )
+            self.assertIsNotNone(wrapper, msg=f"committed output lacks wrapper _co_{fn}")
+            assert wrapper is not None
+            self.assertRegex(_strip_c_non_code(wrapper.group(1)),
+                             r"->ctx_clean_num\s*=\s*0\s*;",
+                             msg=f"committed _co_{fn} must keep ctx_clean_num = 0 init")
         self.assertEqual(coro.count("_scope {"), 4)
         self.assertEqual(coro.count("_clean {"), 4)
         for fn in ("data_send", "task_normal", "task_destoryer"):

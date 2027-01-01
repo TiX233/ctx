@@ -1,6 +1,6 @@
 /*
- * 20_clean_ready_completed.c - destroy a chain whose root is READY and whose
- * child has already completed (but is still linked as parent->son).
+ * 20_clean_ready_completed.c - pause then destroy a chain whose root is READY
+ * and whose child has already completed (but is still linked as parent->son).
  *
  * Timing in the single-threaded runtime:
  *   1. target starts, enters its scope, awaits fast_child(); the child has no
@@ -8,13 +8,15 @@
  *      therefore READY with an active scope while its completed child is still
  *      allocated and linked as target->son.
  *   2. The driver root is dispatched next (it was queued after target) and calls
- *      ctx_coro_destroy(target): both the READY root and the completed child
- *      must be detached and cleaned (child first), with no post-await code of
- *      the target executing.
+ *      ctx_coro_pause(target): pause must remove the READY root from the queue
+ *      and pause both the root and the completed child. ctx_coro_destroy(target)
+ *      then cleans only the root's active scope (the completed child's low clean
+ *      bits are 0, so its callback is skipped) with no post-await code of the
+ *      target executing.
  *   3. The driver then starts a new task; its allocation reuses the freed pool
  *      block of the destroyed root. This exercises physical removal of the
- *      stale READY-queue entry: the new task must run exactly once and reach
- *      its own await/clean normally.
+ *      READY-queue entry by pause (destroy never touches the queue): the new
+ *      task must run exactly once and reach its own await/clean normally.
  *
  * Self-checking: exit 0 + "PASS 20_clean_ready_completed".
  */
@@ -41,7 +43,11 @@ static int g_reuse_id;
 static int g_reuse_clean;
 static int g_reuse_after_await;
 static int g_reuse_after_clean;
+static int g_ready_before_pause;
+static int g_ready_after_pause;
 static int g_ready_after_destroy;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 static struct coro_stu *g_target_handle;
 
@@ -87,8 +93,13 @@ _async void driver(int id)
     g_driver_id = id;
 
     /* Target root is READY here; child is completed and still linked. */
+    g_ready_before_pause = (int)ctx_test_ready_count();
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(g_target_handle);
+    g_ready_after_pause = (int)ctx_test_ready_count();
     ctx_coro_destroy(g_target_handle);
     g_target_handle = NULL;
+    g_steps_after_destroy = (int)ctx_test_get_stats().steps;
     g_ready_after_destroy = (int)ctx_test_ready_count();
 
     /* Likely reuses the destroyed root's pool block. */
@@ -115,7 +126,11 @@ int main(void)
     g_reuse_clean = 0;
     g_reuse_after_await = 0;
     g_reuse_after_clean = 0;
+    g_ready_before_pause = -1;
+    g_ready_after_pause = -1;
     g_ready_after_destroy = -1;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
     g_target_handle = NULL;
 
     g_target_handle = _start_async(NULL, ready_target, 1);
@@ -136,7 +151,10 @@ int main(void)
     CHECK(g_reuse_clean == 1);
     CHECK(g_reuse_after_await == 9);
     CHECK(g_reuse_after_clean == 9);
+    CHECK(g_ready_before_pause == 1);
+    CHECK(g_ready_after_pause == 0);
     CHECK(g_ready_after_destroy == 0);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 1); /* child skipped */
     CHECK(s.now == 1);
     CHECK(s.live_dynamic == 0);
     CHECK(s.live_static == 0);

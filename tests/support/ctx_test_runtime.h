@@ -12,7 +12,8 @@
  *   - _yield()                    -> ctx_coro_wake(co, 0)
  *   - _await / _await_static calls to other translated functions
  *   - small object/frame pools with ctx_mem_alloc()/ctx_mem_free() etc.
- *   - _scope/_clean cancellation cleanup and ctx_coro_destroy() chain removal
+ *   - _scope/_clean cancellation cleanup, whole-chain ctx_coro_pause() and
+ *     ctx_coro_destroy() ("pause first, then destroy"; destroy never detaches)
  *
  * Everything runs on a virtual tick in a single scheduler loop, so tests are
  * deterministic and need no OS, threads, Windows headers, or real time.
@@ -22,6 +23,9 @@
  *   - ltx alarms/topics internal data structures, multi-core, real interrupts
  *   - blocking semantics of delay_ticks()/wait_topic() outside a coroutine
  *   - preemption/pause corner cases of the real scheduler
+ *   - resuming a paused chain wakes only the effective leaf; the "completed
+ *     child before its parent resumes" transition is a pre-existing limitation
+ *     (pause + destroy is the supported cancellation path)
  *   - production ltx subscriber-callback dispatch: ltx_Topic_publish() here
  *     simply wakes/enqueues waiters, so destroying another subscriber *inside*
  *     the same topic subscriber callback cannot be reproduced. Destroying a
@@ -34,9 +38,9 @@
  * reliably at -O0), turning a silent lifetime bug into a deterministic test
  * failure. See CTX_TEST_STACK_CLOBBER_BYTES below.
  *
- * ctx_coro_destroy() also poisons the stack before each cleanup callback, so an
- * automatic variable that a _clean block reads without the translator forcing
- * it into the coroutine frame fails in the same way.
+ * ctx_coro_destroy() also poisons the stack before each actual cleanup callback,
+ * so an automatic variable that a _clean block reads without the translator
+ * forcing it into the coroutine frame fails in the same way.
  */
 #ifndef CTX_TEST_RUNTIME_H
 #define CTX_TEST_RUNTIME_H
@@ -154,22 +158,43 @@ struct coro_stu {
 
 void ctx_coro_init(struct coro_stu *co, uint8_t (*callback)(struct coro_stu *co));
 void ctx_coro_wake(struct coro_stu *co, TickType_t ticks);
+/* Pause the whole effective task chain (leaf -> root through reciprocal,
+ * tracked links): remove every tracked node from the ready queue, clear its
+ * timer/topic wait, set topic_wait_for = NULL and state RT_STATE_PAUSED.
+ * Untracked/forgotten static objects have no scheduler state and are skipped
+ * (safe no-op). Pausing the caller's own chain, a cycle or a chain already
+ * being destroyed increments errors and changes nothing. This is the required
+ * precondition for ctx_coro_destroy(). */
 void ctx_coro_pause(struct coro_stu *co);
+/* Resume wakes the effective leaf after pause. PAUSED is lifted from every
+ * ancestor; resuming a chain whose child already completed before its parent
+ * resumed remains the pre-existing leaf-only limitation. */
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks);
-/* Destroy a whole task chain: detach every node from ready/timer/topic waits,
- * then invoke cleanup callbacks leaf->root (ctx_clean_num |= 0x8000) and release
- * dynamic frames/objects. Static/off-pool objects are left intact but their
- * task-table entries are removed. May be called from another task's callback;
- * destroying the caller's own chain is not supported and increments errors.
+/* Destroy an already-paused entire task chain. Call ctx_coro_pause(co) first:
+ * destroy performs NO ready-queue removal, timer disarm or topic unsubscribe;
+ * it only cleans active scopes, clears links and releases pool memory. Every
+ * tracked node in the effective chain must be in RT_STATE_PAUSED, otherwise the
+ * call is rejected (errors++ and nothing is released). Untracked nodes are
+ * allowed: repeated destroy of a forgotten static object is a safe no-op, and a
+ * node with clean low bits == 0 skips its callback.
+ *
+ * Cleanup runs leaf->root only for nodes with (ctx_clean_num & 0x7FFF) != 0 and
+ * callback != NULL: the high bit is set (keeping the low 15 bits) and the
+ * callback is called (with stack poisoning). A zero low field (no scope, only
+ * non-suspending scopes, completed task or already cleaned node) means the
+ * callback is NOT invoked and the high bit is not set; stats.steps counts only
+ * actual cleanup callback executions. Dynamic frames/objects are freed;
+ * static/off-pool objects stay intact but their task-table entries are removed.
+ * May be called from another task's callback; destroying the caller's own chain
+ * is unsupported and increments errors.
  *
  * Link safety: only reciprocal, tracked links are followed
  * (parent->son == child && child->father == parent); an inconsistent/stale link
  * makes the current node the effective root/leaf. father/son links are cleared
- * before nodes are released (root fields last, after its cleanup callback).
- * An unstarted static object (callback == NULL) is a safe no-op. A completed static root can be destroyed without rerunning clean,
- * and repeatedly destroying such a forgotten static root is safe. The test
- * runtime calls cleanup callbacks directly (with stack poisoning) and therefore
- * counts each non-NULL cleanup callback in stats.steps. */
+ * before nodes are released (root fields last, after its cleanup step). An
+ * unstarted static object (callback == NULL) is a safe no-op. A completed
+ * static root can be destroyed without rerunning clean (low bits are 0), and
+ * repeatedly destroying such a forgotten static root is safe. */
 void ctx_coro_destroy(struct coro_stu *co);
 
 void delay_ticks(TickType_t ticks);
@@ -224,12 +249,13 @@ TickType_t ctx_test_tick(void);
  * after completion/destroy. */
 uint16_t ctx_test_coro_clean_num(const struct coro_stu *co);
 /* Number of entries currently in the deterministic ready queue. Used by
- * fixtures to prove ctx_coro_destroy() physically detached a READY chain. */
+ * fixtures to prove ctx_coro_pause() physically removed a READY chain before
+ * destroy (destroy itself never touches the ready queue). */
 uint32_t ctx_test_ready_count(void);
 
 struct ctx_test_stats {
     TickType_t now;             /* virtual tick when the stats were sampled */
-    uint32_t steps;             /* scheduled + cleanup callback executions */
+    uint32_t steps;             /* dispatched callbacks + actual cleanup callbacks */
     uint32_t alloc_obj;         /* successful ctx_mem_alloc calls */
     uint32_t free_obj;          /* ctx_mem_free calls on pool blocks */
     uint32_t alloc_data;        /* successful ctx_mem_data_alloc calls */

@@ -26,10 +26,6 @@
 uint8_t _cocb_led_blink(struct coro_stu *co) {
     struct _coval_led_blink *_ctxgen_priv = (struct _coval_led_blink *)co->prv_data;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_led_blink_1;
         case 2: goto _ctxgen_label_led_blink_2;
@@ -71,7 +67,7 @@ _ctxgen_label_led_blink_2: ;
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
     }
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);

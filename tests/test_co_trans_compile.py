@@ -41,59 +41,80 @@ Fixture matrix (``tests/fixtures/``):
 * ``14_static_async`` - _async static linkage propagation to generated
   prototypes/definitions.
 * ``15_clean_normal_nested`` - normal nested/sequential _scope/_clean blocks,
-  child-coroutine clean, and ctx_clean_num reset to 0 on a static root.
-* ``16_clean_cancel_nested`` - ctx_coro_destroy() from another running task
-  while parent/child scopes are suspended; leaf-to-root clean order, no
-  post-clean business code, resource release, timer detached, pool accounting.
+  child-coroutine clean, and ctx_clean_num reset to 0 on a static root (the
+  callback-end store is now only a comment; normal scope exits restore 0).
+* ``16_clean_cancel_nested`` - ctx_coro_pause() then ctx_coro_destroy() from
+  another running task while parent/child scopes are suspended; pause detaches
+  the child timer; leaf-to-root clean order (2 cleanup steps), no post-clean
+  business code, resource release, pool accounting.
 * ``17_clean_early_exit`` - return (void/non-void), break/continue across two
   scopes, and goto leaving scopes; inline clean order and post-clean transfers.
 * ``18_clean_use_promotion`` - clean reads reassigned scalar, local array,
   struct and pointer locals outside the scope; cancellation relies on forced
-  promotion and the pre-cleanup stack poison; task without a scope also cancels
-  without running post-await code.
-* ``19_clean_static_child`` - destroy a static _await_static child handle while
-  its scope is active: climbs to the dynamic root, runs child then parent clean,
-  leaves the static object/frame intact but removes its task-table record.
-* ``20_clean_ready_completed`` - destroy a READY root whose child has already
-  completed; completed child and root are both detached/cleaned, the physical
-  READY-queue entry is removed, and a subsequent task can reuse the freed pool
-  block safely.
-* ``21_clean_topic_detach`` - destroy a task suspended on wait_topic with a long
-  timeout inside a scope; topic waiter and timer are detached, later publish
-  wakes nothing, and the scheduler ends at the driver's tick rather than the
-  cancelled timeout.
-* ``22_clean_static_lifecycle`` - never-started static object destroy is a safe
-  no-op; a normally completed static root can be destroyed without rerunning its
-  clean, its frame stays intact, its task-table record is removed, and a second
-  destroy of the forgotten static root is safe.
+  promotion and the pre-cleanup stack poison. A task with NO scope is paused then
+  destroyed: its low clean bits are 0, so destroy skips the callback entirely
+  (0 cleanup steps) and post-await code never runs.
+* ``19_clean_static_child`` - pause then destroy a static _await_static child
+  handle while its scope is active: both climb to the dynamic root, both active
+  scopes run clean (2 steps), the static frame stays intact and its task-table
+  record is removed.
+* ``20_clean_ready_completed`` - pause then destroy a READY root whose child has
+  already completed; pause physically removes the READY-queue entry (ready
+  count 1 -> 0) before destroy, destroy cleans only the active root (1 step;
+  the completed child's low clean bits are 0 so its callback is skipped), and a
+  subsequent task safely reuses the freed pool block.
+* ``21_clean_topic_detach`` - pause then destroy a task suspended on wait_topic
+  with a long timeout inside a scope; pause removes the topic waiter and timeout
+  (waiting_topics 1 -> 0), later publish wakes nothing, destroy runs clean once
+  (1 step), and the scheduler ends at the driver's tick.
+* ``22_clean_static_lifecycle`` - pause/destroy of a never-started static object
+  is a safe no-op; a normally completed static root has low clean bits 0, so
+  destroy skips the callback (no high bit, no cleanup step); repeated
+  pause/destroy of the forgotten static root is safe.
 * ``23_clean_static_child_completed`` - a completed static child still has a
-  father pointer to its live parent while parent->son is already NULL; destroy
-  of the child uses valid-link checks, treats it as the effective root, does not
-  destroy the parent, does not rerun child clean, and clears child links.
+  father pointer to its live parent while parent->son is already NULL; pause and
+  destroy use valid-link checks, treat the child as the effective root, do not
+  pause/destroy the parent, skip the child's callback (low clean bits 0, 0
+  steps), and clear child links.
 * ``24_clean_topic_peer_destroy`` - two waiters on one topic are woken by a
-  publish; waiter A destroys waiter B while B is READY with an active scope, so
-  B's ready entry is removed and B's clean runs without its post-wait code.
+  publish; waiter A pauses then destroys waiter B while B is READY with an
+  active scope: pause removes B's ready entry, destroy runs B's clean once (1
+  step) without its post-wait code, and A completes normally.
 
-Clean/destroy runtime scope and limitations:
+Round-3 pause/destroy runtime scope and limitations:
 
-* ``ctx_coro_destroy`` handles the whole effective root-to-leaf chain, detaches
-  every node from ready/timer/topic waiting, runs clean callbacks leaf-to-root
-  after stack poisoning, frees dynamic frames/objects, and clears father/son
-  links. It follows only reciprocal tracked links; stale father/son pointers
-  make the current node the effective root/leaf instead of being followed.
+* ``ctx_coro_pause(co)`` pauses the whole effective chain (leaf<->root through
+  reciprocal tracked links): removes every tracked node from the ready queue,
+  clears its timer/topic wait (``topic_wait_for = NULL``) and sets
+  ``RT_STATE_PAUSED``.
+* ``ctx_coro_destroy(co)`` no longer detaches scheduling. Every tracked node in
+  the effective chain must already be PAUSED, otherwise the call is rejected
+  (``errors++``) and nothing is released. Untracked nodes (forgotten static
+  objects) are allowed; unstarted objects (``callback == NULL``) are a safe
+  no-op. Destroy follows only reciprocal, tracked links; stale father/son
+  pointers make the current node the effective root/leaf. Links are cleared
+  before release (root fields last).
+* A cleanup callback runs only when ``(ctx_clean_num & 0x7FFF) != 0`` and
+  callback != NULL: only then is the high bit set and the callback invoked
+  (after stack poisoning). A zero low field (no scope, only non-suspending
+  scopes, completed task or already-cleaned node) means no high bit is set and
+  no callback runs. ``stats.steps`` counts dispatched callbacks plus actual
+  cleanup callbacks only; skipped callbacks add nothing.
 * Destroying a chain from another task's callback is supported (including a
-  topic-woken task destroying a peer waiter). Destroying the caller's own chain
-  is intentionally unsupported and is counted in ``errors``.
+  topic-woken task pausing/destroying a peer waiter). Destroying the caller's
+  own chain is intentionally unsupported and counted in ``errors``.
 * The test runtime's ``ltx_Topic_publish`` enqueues waiters rather than invoking
   ltx subscriber callbacks, so the production "destroy another subscriber
-  during the same subscriber callback" dispatch cannot be reproduced here;
-  fixture 24 models the nearest equivalent after publish. This is documented in
-  ``tests/support/ctx_test_runtime.h`` and ``works/dev-runtime/``.
+  during the same subscriber callback" cannot be reproduced here; fixture 24
+  models the nearest equivalent after publish. This is documented in
+  ``tests/support/ctx_test_runtime.h`` and ``works/dev-runtime-r3/``.
 * Static/off-pool objects are never physically freed by the test runtime; their
-  task-table records are removed (``rt_forget``). ``ctx_coro_destroy`` on an
-  unstarted static object (``callback == NULL``) is a safe no-op. A completed
-  static root may be destroyed (its clean must not rerun) and repeated destroy
-  is safe.
+  task-table records are removed (``rt_forget``). A completed static root can be
+  destroyed without rerunning clean, and repeated pause/destroy is safe.
+* Resume wakes the effective leaf and lifts PAUSED from ancestors; resuming a
+  completed-child transition before its parent remains the pre-existing
+  leaf-only limitation. The CORE_NUM=2 compile/link regression lives in
+  ``tests/test_co_trans_real_ltx.py`` (``RealLtxMulticoreDestroyLinkTests``).
 
 Missing translator or C compiler produces a clear skip, never a false pass.
 No third-party dependencies; run with::

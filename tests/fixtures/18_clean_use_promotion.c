@@ -3,10 +3,11 @@
  * outside the scope, so the translator must force those locals into the
  * coroutine frame even when ordinary liveness alone would not.
  *
- * The target is suspended at an await inside its scope, then destroyed from an
- * independent driver task. The runtime poisons the stack before every cleanup
- * callback; reading an un-promoted scalar/array/struct/pointer would therefore
- * see poisoned bytes (or crash when dereferencing a poisoned pointer) at -O0.
+ * The target is suspended at an await inside its scope, then paused and
+ * destroyed from an independent driver task. The runtime poisons the stack
+ * before every actual cleanup callback; reading an un-promoted
+ * scalar/array/struct/pointer would therefore see poisoned bytes (or crash when
+ * dereferencing a poisoned pointer) at -O0.
  *
  * Covered clean-referenced locals:
  *   - int reassigned = 1; ... reassigned = 2; _await ...; reassigned = 3;
@@ -15,8 +16,10 @@
  *   - local struct info_t info, filled before the await;
  *   - local int *ptr, assigned to a global buffer and dereferenced in clean.
  *
- * Also cancels a task with NO scope while it is suspended at an await: its
- * clean prologue must return without executing post-await business code.
+ * Also cancels a task with NO scope while it is suspended at an await: the
+ * task has no active clean state, so pause removes its timer and destroy skips
+ * the callback entirely (no cleanup step is counted) and post-await business
+ * code never runs.
  * Unsafe _var_local rejection is intentionally left to unit tests.
  *
  * Self-checking: exit 0 + "PASS 18_clean_use_promotion".
@@ -49,6 +52,9 @@ static int g_buffer[4];
 
 static struct coro_stu *g_promote_handle;
 static struct coro_stu *g_noscope_handle;
+static int g_steps_before_destroy;
+static int g_steps_after_promote;
+static int g_steps_after_noscope;
 
 _async void promote_target(int id)
 {
@@ -102,8 +108,13 @@ _async void promotion_driver(int wait_ticks)
 {
     _await delay_ticks(wait_ticks);
 
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(g_promote_handle);
     ctx_coro_destroy(g_promote_handle);
+    g_steps_after_promote = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(g_noscope_handle);
     ctx_coro_destroy(g_noscope_handle);
+    g_steps_after_noscope = (int)ctx_test_get_stats().steps;
     g_promote_handle = NULL;
     g_noscope_handle = NULL;
     return;
@@ -130,6 +141,9 @@ int main(void)
     g_noscope_after = 0;
     g_promote_handle = NULL;
     g_noscope_handle = NULL;
+    g_steps_before_destroy = 0;
+    g_steps_after_promote = 0;
+    g_steps_after_noscope = 0;
 
     g_promote_handle = _start_async(NULL, promote_target, 7);
     g_noscope_handle = _start_async(NULL, noscope_task, 5);
@@ -150,6 +164,8 @@ int main(void)
     CHECK(g_after_clean == 0);
     CHECK(g_noscope_before == 5);
     CHECK(g_noscope_after == 0);
+    CHECK(g_steps_after_promote - g_steps_before_destroy == 1);
+    CHECK(g_steps_after_noscope - g_steps_after_promote == 0);
     CHECK(s.now == 3);
     CHECK(s.live_dynamic == 0);
     CHECK(s.live_static == 0);

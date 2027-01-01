@@ -26,10 +26,6 @@
 uint8_t _cocb_task_wait_events(struct coro_stu *co) {
     struct _coval_task_wait_events *_ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_task_wait_events_1;
     }
@@ -67,7 +63,7 @@ _ctxgen_label_task_wait_events_1: ;
             printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
         }
     }
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -171,10 +167,6 @@ uint8_t _cocb_task_events_publisher(struct coro_stu *co) {
     struct _coval_task_events_publisher *_ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
     (void)_ctxgen_priv;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_task_events_publisher_1;
         case 2: goto _ctxgen_label_task_events_publisher_2;
@@ -218,7 +210,7 @@ _ctxgen_label_task_events_publisher_2: ;
     /* END: 检测到 _await 关键字，替换 */
     printf("    publish 0b0110\n");
     ctx_Events_publish(&events_test, 0x0006);
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);

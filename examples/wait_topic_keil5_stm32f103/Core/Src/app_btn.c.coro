@@ -26,10 +26,6 @@ uint8_t _cocb_btn_check(struct coro_stu *co) {
     struct _coval_btn_check *_ctxgen_priv = (struct _coval_btn_check *)co->prv_data;
     (void)_ctxgen_priv;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_btn_check_1;
         case 2: goto _ctxgen_label_btn_check_2;
@@ -96,7 +92,7 @@ _ctxgen_label_btn_check_3: ;
         co->son = NULL;
         /* END: 检测到 _await 关键字，替换 */
     }
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);

@@ -95,9 +95,13 @@ void ctx_coro_wake(struct coro_stu *co, TickType_t ticks);
 void ctx_coro_pause(struct coro_stu *co);
 // 恢复 某协程任务链 的执行
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks);
-// 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
+// 销毁 某协程任务链，由内而外逆序调用活动的 _clean 块
 // 注意：
-//   - 当前仅在 ltx_cfg_CORE_NUM == 1 下实现；多核版本仍需并发安全设计
+//   - 调用前必须先 ctx_coro_pause(co)；
+//   - 仅当节点 ctx_clean_num 的低 15 位非 0（有活动可取消 scope）时才进入 callback；
+//     无活动 clean 的节点直接摘链释放，不执行业务代码
+//   - 多核实现为实验性（编译时会出现 #warning）：调用者必须确保整条链已暂停且
+//     所有运行中的 callback 已退出，否则仍可能并发访问被释放对象
 //   - co 必须是已启动/初始化过的对象；不能销毁当前正在执行的任务或其父链
 //   - 建议传入任务链根句柄；传入活动子句柄会连同父链一起被销毁；销毁后句柄失效
 //   - 链上所有任务都应使用支持 _scope/_clean 的翻译器生成；旧翻译产物不会响应取消

@@ -12,30 +12,38 @@
  * Phases:
  *   0  normal nested/sequential scopes + dynamic child (static root object):
  *      clean order, return value, ctx_clean_num reset to 0 on completion.
- *   1  destroy a dynamic parent -> dynamic child chain while both are
- *      suspended inside nested scopes: leaf->root clean ('d' child, 'm' inner,
- *      'a' outer), no post-await/post-clean business, child delay(10) removed
- *      so the scheduler ends at tick +4.
- *   2  destroy a task that has NO _scope while it is suspended in delay(50):
- *      the per-function clean prologue returns without running post-await
- *      business, the stale 50-tick alarm is removed.
- *   3  destroy a task suspended in wait_topic(timeout=100) inside a scope,
- *      then publish the topic: the subscription and alarm must be removed, no
- *      stale wake-up, clean runs once, scheduler ends at tick +1.
- *   4  destroy a READY parent whose child already completed (fast_child
- *      completed inline and is still linked as parent->son).  Exercises the
- *      production ctx_coro_destroy fix: the whole chain is detached from the
- *      ltx alarm/topic queues, the completed child is cleaned/freed first, the
- *      READY parent body never resumes, and the freed pool blocks can be
- *      reused by a new task that runs exactly once.
- *   5  destroy via the static child handle of an _await_static call while the
- *      dynamic parent chain is suspended: destroy climbs child -> dynamic
- *      parent, cleans static child then parent, clears the static object's
- *      links, leaves its frame intact, and a second destroy is a safe no-op.
+ *   1  pause then destroy a dynamic parent -> dynamic child chain while both
+ *      are suspended inside nested scopes: pause removes the chain from the
+ *      ltx queues, destroy runs leaf->root clean ('d' child, 'm' inner, 'a'
+ *      outer) with no post-await/post-clean business; the child delay(10) is
+ *      gone so the scheduler ends at tick +4.
+ *   2  pause then destroy a task that has NO _scope while it is suspended in
+ *      delay(50): pause removes the stale 50-tick alarm, destroy skips the
+ *      cleanup callback because the low clean bits are 0 (no-scope tasks have
+ *      no clean state), and post-await business never runs.
+ *   3  pause then destroy a task suspended in wait_topic(timeout=100) inside a
+ *      scope, then publish the topic: pause removes the subscription and
+ *      timeout alarm, no stale wake-up, destroy runs clean once, scheduler ends
+ *      at tick +1.
+ *   4  pause then destroy a READY parent whose child already completed
+ *      (fast_child completed inline and is still linked as parent->son).
+ *      Exercises round-3 pause/destroy separation: pause removes the READY
+ *      parent topic and the completed child from scheduling (ltx queues are
+ *      already quiescent before destroy); destroy cleans the still-active
+ *      parent scope, skips the completed child's callback (low clean bits 0),
+ *      frees the whole chain, and the freed pool blocks can be reused by a new
+ *      task that runs exactly once.
+ *   5  pause then destroy via the static child handle of an _await_static call
+ *      while the dynamic parent chain is suspended: pause climbs child ->
+ *      dynamic parent and removes the child's alarm; destroy cleans static
+ *      child then parent, clears the static object's links and leaves its frame
+ *      intact. A repeated pause/destroy is a safe no-op (low clean bits are 0,
+ *      so the callback is skipped).
  *
  * Direct ltx-internal assertions (topic queue / alarm list) are used inside the
- * cancel drivers to prove the physical detach performed by ctx_coro_destroy;
- * they are valid for the single-core ltx build used by this test config.
+ * cancel drivers to prove the physical detach performed by ctx_coro_pause
+ * BEFORE ctx_coro_destroy; destroy no longer detaches scheduling. They are
+ * valid for the single-core ltx build used by this test config.
  */
 #include "ltx.h"
 #include "ctx.h"
@@ -90,8 +98,9 @@ static void expect_impl(int ok, const char *text, int line)
     } \
 } while (0)
 
-/* After a destroy that removed every stale timer/topic, and while the current
- * driver callback is running, both ltx queues must be empty. */
+/* After pause removed every stale timer/topic entry, and while the current
+ * driver callback is running, both ltx queues must be empty. ctx_coro_destroy()
+ * must not be needed for (and must not perform) this detach. */
 static void expect_ltx_quiescent(void)
 {
     EXPECT(ltx_sys_topic_queue.next == NULL);
@@ -238,9 +247,11 @@ _async void cancel_driver(int wait_ticks)
         EXPECT(ltx_sys_topic_queue.next == NULL);
         EXPECT(ltx_sys_alarm_list.next != NULL);
     }
+    ctx_coro_pause(g_cancel_parent_handle);
+    /* pause removed the child's delay(10) alarm and any queued topic. */
+    expect_ltx_quiescent();
     ctx_coro_destroy(g_cancel_parent_handle);
     g_cancel_parent_handle = NULL;
-    /* The child's delay(10) alarm and any queued topic must be gone. */
     expect_ltx_quiescent();
 
     mark('Q');
@@ -276,6 +287,9 @@ _async void noscope_driver(int wait_ticks)
     EXPECT(g_noscope_handle != NULL);
     /* The target's 50-tick alarm is the only armed timer right now. */
     EXPECT(ltx_sys_alarm_list.next != NULL);
+    ctx_coro_pause(g_noscope_handle);
+    /* pause removed the 50-tick alarm; destroy only releases the task. */
+    expect_ltx_quiescent();
     ctx_coro_destroy(g_noscope_handle);
     g_noscope_handle = NULL;
     expect_ltx_quiescent();
@@ -325,10 +339,13 @@ _async void topic_driver(int unused)
      * 100-tick timeout alarm is armed. */
     EXPECT(g_clean_topic.subscriber_head.next != NULL);
     EXPECT(ltx_sys_alarm_list.next != NULL);
+    ctx_coro_pause(g_topic_handle);
+    /* pause must detach the timeout alarm AND the topic subscription before
+     * destroy is called; destroy itself does no scheduling detach. */
+    expect_ltx_quiescent();
+    EXPECT(g_clean_topic.subscriber_head.next == NULL);
     ctx_coro_destroy(g_topic_handle);
     g_topic_handle = NULL;
-
-    /* The timeout alarm AND the topic subscription must be detached. */
     expect_ltx_quiescent();
     EXPECT(g_clean_topic.subscriber_head.next == NULL);
 
@@ -439,12 +456,12 @@ _async void ready_driver(int unused)
     EXPECT(ltx_sys_topic_queue_tail == &target->alarm_next_run.topic);
     EXPECT(ltx_sys_alarm_list.next == NULL);
 
-    ctx_coro_destroy(target);
+    ctx_coro_pause(target);
     g_ready_handle = NULL;
-
-    /* ctx_coro_destroy must physically unlink the READY parent topic and the
-     * completed child (no stale queue entry that could later hit freed or
-     * reused pool memory). */
+    /* pause must physically unlink the READY parent topic and pause the
+     * completed child before destroy; no stale queue entry may survive. */
+    expect_ltx_quiescent();
+    ctx_coro_destroy(target);
     expect_ltx_quiescent();
     mark('E');
 
@@ -516,12 +533,14 @@ _async void static_driver(int wait_ticks)
     _await delay_ticks(wait_ticks);
 
     mark('K');
-    /* Child handle: destroy must climb the valid parent<->son links to the
-     * dynamic parent root and clean the static child first. */
+    /* Child handle: pause and destroy must both climb the valid parent<->son
+     * links to the dynamic parent root; destroy cleans the static child first. */
     EXPECT(g_static_child.father != NULL);
     EXPECT(g_static_child.son == NULL);
     EXPECT(g_static_child.ctx_clean_num == 1);
     EXPECT(ltx_sys_alarm_list.next != NULL); /* static child's delay(10) */
+    ctx_coro_pause(&g_static_child);
+    expect_ltx_quiescent();
     ctx_coro_destroy(&g_static_child);
     expect_ltx_quiescent();
     EXPECT(g_static_child.father == NULL);
@@ -532,8 +551,11 @@ _async void static_driver(int wait_ticks)
     EXPECT(g_static_parent_clean == 1);
     EXPECT(g_static_child_clean == 1);
 
-    /* Repeating destroy on the already-cleaned static object must be a safe
-     * no-op: no second clean, links stay clear, frame stays intact. */
+    /* Repeating pause/destroy on the already-cleaned static object must be a
+     * safe no-op: low clean bits are 0, so the callback is skipped; no second
+     * clean, links stay clear, frame stays intact. */
+    ctx_coro_pause(&g_static_child);
+    expect_ltx_quiescent();
     ctx_coro_destroy(&g_static_child);
     expect_ltx_quiescent();
     EXPECT(g_static_parent_clean == 1);

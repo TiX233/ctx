@@ -302,46 +302,18 @@ void ctx_coro_wake(struct coro_stu *co, TickType_t ticks){
 }
 
 
-#if (ltx_cfg_CORE_NUM == 1)
-// 暂停 某协程任务 的执行，会遍历整条调用链，暂停最终的子协程
-void ctx_coro_pause(struct coro_stu *co){
-    if(co == NULL){
-        return ;
-    }
-    
-    while(co->son != NULL){
-        co = co->son;
-    }
-    ltx_Alarm_remove(&(co->alarm_next_run));
-    
-    if(co->topic_wait_for != NULL){
-        ltx_Topic_unsubscribe(&(co->subscriber_topic));
-    }
-}
-
-// 恢复 某协程任务 的执行，会遍历整条调用链，唤醒最终的子协程
-// ticks 传入 0 则代表尽快唤醒
-void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
-    if(co == NULL){
-        return ;
-    }
-    while(co->son != NULL){
-        co = co->son;
-    }
-    
-    if(!ticks){ // 要求尽快执行
-        ltx_Topic_publish(&(co->alarm_next_run.topic));
-        return ;
-    }
-
-    ltx_Alarm_add(&(co->alarm_next_run), ticks);
-    if(co->topic_wait_for != NULL){
-        ltx_Topic_subscribe(co->topic_wait_for, &(co->subscriber_topic));
-    }
-}
-
-// 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
-void ctx_coro_destroy(struct coro_stu *co){
+/* Destroy an already-paused task chain.
+ *
+ * The caller MUST call ctx_coro_pause() first and, on multi-core builds, wait
+ * until every running callback on the chain has returned.  This helper
+ * deliberately does not detach ready/timer/topic nodes: pausing owns that
+ * responsibility.
+ *
+ * Cleanup callbacks are invoked leaf->root only when the low 15 bits of
+ * ctx_clean_num identify an active cancellable scope.  A zero low field means
+ * there is no armed scope to clean, so the callback is skipped entirely.
+ */
+static void ctx_coro_destroy_chain(struct coro_stu *co){
     if(co == NULL || co->callback == NULL){
         return ;
     }
@@ -357,25 +329,12 @@ void ctx_coro_destroy(struct coro_stu *co){
         root = root->father;
     }
 
-    // 先把整条链（包括已 READY、待恢复的父节点）从 ltx 的闹钟/话题队列中摘除，
-    // 否则释放后事件队列仍持有 topic 指针，调度器稍后会访问已释放内存。
-    for(struct coro_stu *node = leaf; ; node = node->father){
-        ltx_Alarm_remove(&(node->alarm_next_run));
-        if(node->topic_wait_for != NULL){
-            ltx_Topic_unsubscribe(&(node->subscriber_topic));
-            node->topic_wait_for = NULL;
-        }
-        if(node == root){
-            break;
-        }
-    }
-
-    // 逆序调用所有协程，同步执行
+    // 逆序调用有活动清理状态的协程，同步执行。
     for(struct coro_stu *node = leaf; ; ){
-        // 调用清理块（链上对象正常都由 wrapper 初始化过 callback；保留守卫避免
-        // 未启动/异常对象在析构时直接空指针调用）
-        if(node->callback != NULL){
-            node->ctx_clean_num |= 0x8000;
+        uint16_t active_clean = (uint16_t)(node->ctx_clean_num & 0x7FFFu);
+        node->topic_wait_for = NULL; // pause 已摘订阅；这里只清理字段
+        if(active_clean != 0 && node->callback != NULL){
+            node->ctx_clean_num = (uint16_t)(active_clean | 0x8000u);
             (void)node->callback(node);
         }
         if(node == root){
@@ -399,41 +358,102 @@ void ctx_coro_destroy(struct coro_stu *co){
     ctx_mem_free(root);
 }
 
-#else
-// 暂停 某协程任务 的执行，会遍历整条调用链，暂停最终的子协程
+
+#if (ltx_cfg_CORE_NUM == 1)
+// 暂停整条任务链（含 READY 父节点）的执行
 void ctx_coro_pause(struct coro_stu *co){
-    _LTX_CRITICAL_INTO();
+    if(co == NULL){
+        return ;
+    }
+
+    // 暂停整条链：不仅 leaf，READY 父节点（例如子任务刚完成、父尚未恢复）
+    // 也必须从就绪队列/闹钟/订阅中摘除，否则 destroy 前仍可能被调度。
+    struct coro_stu *leaf = co;
+    while(leaf->son != NULL && leaf->son->father == leaf){
+        leaf = leaf->son;
+    }
+    for(struct coro_stu *node = leaf; ; node = node->father){
+        ltx_Alarm_remove(&(node->alarm_next_run));
+        if(node->topic_wait_for != NULL){
+            ltx_Topic_unsubscribe(&(node->subscriber_topic));
+        }
+        if(node->father == NULL || node->father->son != node){
+            break;
+        }
+    }
+}
+
+// 恢复某协程任务链的执行，唤醒最终的子协程
+// ticks 传入 0 则代表尽快唤醒
+void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
+    if(co == NULL){
+        return ;
+    }
     while(co->son != NULL){
         co = co->son;
     }
+    
+    if(!ticks){ // 要求尽快执行
+        ltx_Topic_publish(&(co->alarm_next_run.topic));
+        return ;
+    }
+
+    ltx_Alarm_add(&(co->alarm_next_run), ticks);
+    if(co->topic_wait_for != NULL){
+        ltx_Topic_subscribe(co->topic_wait_for, &(co->subscriber_topic));
+    }
+}
+
+// 销毁 某协程任务链，由内而外逆序调用 _clean 块
+// 注意：调用前必须先 ctx_coro_pause(co)，确保整条链已从调度器摘除；
+// 本函数不再关闹钟/摘订阅/清就绪队列。
+void ctx_coro_destroy(struct coro_stu *co){
+    ctx_coro_destroy_chain(co);
+}
+
+#else
+// 暂停 某协程任务链 的执行：暂停整条链，而不是只暂停 leaf。
+void ctx_coro_pause(struct coro_stu *co){
+    if(co == NULL){
+        return ;
+    }
+    _LTX_CRITICAL_INTO();
     // 因为暂停和恢复发生在业务层，设计上不希望委托给 ltx，造成额外的引用开销。所以可能会出现例如：
     // 函数A 准备 _await 函数B 时，因为需要先分配 B 的内存，才能把 A 的 son 指定为 B
     // 此时 A 已经是准备暂停态，如果把 A 当做最后一个节点去暂停则没办法暂停 B，也就是这个任务最终不会被暂停。
     // 并且更重要的是，外部如果在 A 暂停期间恢复 A，并且此时 B 也在运行，那么 A 就只能获取到错误的返回值
     // 更危险的情况下，A 如果执行完毕释放了内存，此时 B 想要恢复 father 会使用到野指针
     // 所以下面这个标志位的作用就是防止无法暂停任务的边界情况，需要至少 V0.10 版本的翻译脚本
-    co->flag_is_paused = 1;
-
-    // ltx_Alarm_remove(&(co->alarm_next_run));
-    __ltx_MC_Alarm_remove(&(co->alarm_next_run));
-    
-    if(co->topic_wait_for != NULL){
-        // ltx_Topic_unsubscribe(&(co->subscriber_topic));
+    // 对整条链设置请求标志并摘掉待运行节点；READY 父节点也必须在 pause 中处理，
+    // 不能只处理 leaf，否则子任务刚完成、父尚未恢复时 destroy 前仍可能被调度。
+    struct coro_stu *leaf = co;
+    while(leaf->son != NULL && leaf->son->father == leaf){
+        leaf = leaf->son;
+    }
+    for(struct coro_stu *node = leaf; ; node = node->father){
+        node->flag_is_paused = 1;
+        __ltx_MC_Alarm_remove(&(node->alarm_next_run));
+        if(node->topic_wait_for != NULL){
+            // ltx_Topic_unsubscribe(&(node->subscriber_topic));
             // 应该可以不用判断前继，暂时保留
-            if(co->subscriber_topic.prev != NULL){
-                co->subscriber_topic.prev->next = co->subscriber_topic.next;
+            if(node->subscriber_topic.prev != NULL){
+                node->subscriber_topic.prev->next = node->subscriber_topic.next;
                 
-                if(co->subscriber_topic.next != NULL){
-                    co->subscriber_topic.next->prev = co->subscriber_topic.prev;
-                    co->subscriber_topic.next = NULL;
+                if(node->subscriber_topic.next != NULL){
+                    node->subscriber_topic.next->prev = node->subscriber_topic.prev;
+                    node->subscriber_topic.next = NULL;
                 }
-                co->subscriber_topic.prev = NULL;
+                node->subscriber_topic.prev = NULL;
             }
+        }
+        if(node->father == NULL || node->father->son != node){
+            break;
+        }
     }
     _LTX_CRITICAL_OUTO();
 }
 
-// 恢复 某协程任务 的执行，会遍历整条调用链，唤醒最终的子协程
+// 恢复某协程任务链的执行，唤醒最终的子协程；同时清除整链的暂停请求标志
 // ticks 传入 0 则代表尽快唤醒
 void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
     if(co == NULL){
@@ -443,9 +463,19 @@ void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
     TickType_t now_tick = ltx_Sys_get_tick();
 
     _LTX_CRITICAL_INTO();
-    while(co->son != NULL){
-        co = co->son;
+    struct coro_stu *leaf = co;
+    while(leaf->son != NULL && leaf->son->father == leaf){
+        leaf = leaf->son;
     }
+    // resume 必须清掉整链的暂停请求标志；否则 leaf 完成唤醒父任务时，
+    // 父任务残留的 flag_is_paused 会让唤醒被当作“已暂停”而丢弃。
+    for(struct coro_stu *node = leaf; ; node = node->father){
+        node->flag_is_paused = 0;
+        if(node->father == NULL || node->father->son != node){
+            break;
+        }
+    }
+    co = leaf;
     
     if(!ticks){ // 要求尽快执行
         // ltx_Topic_publish(&(co->alarm_next_run.topic));
@@ -491,6 +521,14 @@ void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
     if(flag_need_set_schedule){
         _LTX_SET_SCHEDULE_FLAG();
     }
+}
+
+#warning "ctx_coro_destroy: multi-core support is experimental; call ctx_coro_pause() and ensure every callback on the chain has returned before destroying"
+// 销毁 某协程任务链，由内而外逆序调用 _clean 块
+// 注意：调用前必须先 ctx_coro_pause(co)，并在多核下等待链上运行的 callback 退出；
+// 本函数不再关闹钟/摘订阅/清就绪队列。多核实现为实验性，存在并发风险。
+void ctx_coro_destroy(struct coro_stu *co){
+    ctx_coro_destroy_chain(co);
 }
 #endif
 

@@ -1,16 +1,18 @@
 /*
  * 24_clean_topic_peer_destroy.c - two tasks wait on the same topic; after a
- * publisher wakes both, the first woken waiter destroys the second waiter
- * before it gets to run. Best-effort model of "destroy another waiter while
- * handling a topic-triggered activation" in the deterministic test runtime.
+ * publisher wakes both, the first woken waiter pauses and destroys the second
+ * waiter before it gets to run. Best-effort model of "destroy another waiter
+ * while handling a topic-triggered activation" in the deterministic test
+ * runtime.
  *
  * The test runtime's ltx_Topic_publish() enqueues all current waiters (there is
  * no production ltx subscriber-callback dispatch to run destroy inside). The
  * scenario therefore exercises the closest equivalent:
  *   - both waiters are READY after the publish; waiter A is dispatched first;
- *   - A calls ctx_coro_destroy(waiter B handle) while B is READY with an active
- *     scope; B's ready-queue entry is removed, B's clean runs, and B's
- *     post-wait business code does not execute;
+ *   - A calls ctx_coro_pause(waiter B handle) then ctx_coro_destroy(B) while B
+ *     is READY with an active scope; pause removes B's ready-queue entry and
+ *     destroy runs B's clean (exactly one cleanup step), while B's post-wait
+ *     business code does not execute;
  *   - A then finishes its own scope/clean normally. No timer at tick 100 remains
  *     (final tick 3), waiting_topics == 0, all roots freed.
  *
@@ -43,6 +45,10 @@ static int g_b_woke;
 static int g_b_clean;
 static int g_b_done;
 static int g_a_destroyed_b;
+static int g_ready_before_pause;
+static int g_ready_after_pause;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 _async void waiter_a(int id)
 {
@@ -53,7 +59,12 @@ _async void waiter_a(int id)
         g_a_woke = id;
 
         /* B is READY (woken by the same publish) but not dispatched yet. */
+        g_ready_before_pause = (int)ctx_test_ready_count();
+        g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+        ctx_coro_pause(g_waiter_b_handle);
+        g_ready_after_pause = (int)ctx_test_ready_count();
         ctx_coro_destroy(g_waiter_b_handle);
+        g_steps_after_destroy = (int)ctx_test_get_stats().steps;
         g_waiter_b_handle = NULL;
         g_a_destroyed_b = 1;
     } _clean {
@@ -104,6 +115,10 @@ int main(void)
     g_b_clean = 0;
     g_b_done = 0;
     g_a_destroyed_b = 0;
+    g_ready_before_pause = -1;
+    g_ready_after_pause = -1;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
 
     /* Start order makes waiter A run first after the shared publish. */
     _start_async(NULL, waiter_a, 1);
@@ -123,6 +138,9 @@ int main(void)
     CHECK(g_b_woke == 0);
     CHECK(g_b_clean == 1);
     CHECK(g_b_done == 0);
+    CHECK(g_ready_before_pause == 1);
+    CHECK(g_ready_after_pause == 0);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 1);
     CHECK(s.now == 3);
     CHECK(s.live_dynamic == 0);
     CHECK(s.live_static == 0);

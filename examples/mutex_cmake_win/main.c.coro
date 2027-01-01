@@ -28,10 +28,6 @@ uint8_t _cocb_task_1(struct coro_stu *co) {
     struct _coval_task_1 *_ctxgen_priv = (struct _coval_task_1 *)co->prv_data;
     (void)_ctxgen_priv;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_task_1_1;
         case 2: goto _ctxgen_label_task_1_2;
@@ -100,7 +96,7 @@ _ctxgen_label_task_1_3: ;
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
     printf("task1 exit.(%d)\n", ltx_Sys_get_tick());
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -204,10 +200,6 @@ uint8_t _cocb_task_2(struct coro_stu *co) {
     struct _coval_task_2 *_ctxgen_priv = (struct _coval_task_2 *)co->prv_data;
     (void)_ctxgen_priv;
 
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
-
     switch(co->step){
         case 1: goto _ctxgen_label_task_2_1;
         case 2: goto _ctxgen_label_task_2_2;
@@ -293,7 +285,7 @@ _ctxgen_label_task_2_4: ;
     co->son = NULL;
     /* END: 检测到 _await 关键字，替换 */
     printf("task2 exit.(%d)\n", ltx_Sys_get_tick());
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);
@@ -398,10 +390,6 @@ struct coro_stu* _co_task_2(struct coro_stu *father, struct coro_stu *co) {
 uint8_t _cocb_task_3(struct coro_stu *co) {
     struct _coval_task_3 *_ctxgen_priv = (struct _coval_task_3 *)co->prv_data;
     (void)_ctxgen_priv;
-
-    if(co->ctx_clean_num & 0x8000){
-        return 0;
-    }
 
     switch(co->step){
         case 1: goto _ctxgen_label_task_3_1;
@@ -532,7 +520,7 @@ _ctxgen_label_task_3_6: ;
     }
     printf("task3 take mutex timeout, retry...(%d)\n", ltx_Sys_get_tick());
 _ctxgen_end_task_3: ;
-    co->ctx_clean_num = 0;
+    // co->ctx_clean_num = 0; // 复位清理状态
     // co->step = 0; // 复位状态机
     if(co->father == NULL){ // 没有父协程则自己 free 自己
         ctx_mem_data_free(co->prv_data);

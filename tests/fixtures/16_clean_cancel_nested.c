@@ -3,15 +3,18 @@
  * running task while both coroutines are inside nested scopes.
  *
  * Covers:
- *   - ctx_coro_destroy() called from a driver callback on an independent chain;
+ *   - ctx_coro_pause() then ctx_coro_destroy() called from a driver callback on
+ *     an independent chain (destroy itself no longer detaches scheduling);
  *   - the parent has two nested scopes and the active chain (parent -> child)
  *     is cleaned leaf-to-root: child clean ('d'), parent inner clean ('m'),
  *     then parent outer clean ('a');
  *   - clean blocks run only for scopes active at the suspend point, and code
  *     after the await/after the scope never executes after cancellation;
  *   - resources held outside the scopes are released by clean (flags return 0);
- *   - child timer at tick 10 is detached by destroy: the scheduler goes idle at
+ *   - child timer at tick 10 is detached by pause: the scheduler goes idle at
  *     tick 4 instead of waking a stale child;
+ *   - destroy executes exactly two cleanup callbacks (child + parent), counted
+ *     by the runtime's steps statistic;
  *   - dynamic pool objects/frames are all freed and no task-table leftovers
  *     remain (live_dynamic == 0, errors == 0).
  *
@@ -50,6 +53,8 @@ static int g_parent_after_clean;
 static int g_child_after_await;
 static int g_child_after_clean;
 static struct coro_stu *g_parent_handle;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 _async void child_worker(int id)
 {
@@ -103,7 +108,10 @@ _async void driver(int wait_ticks)
     _await delay_ticks(wait_ticks);
 
     mark('K');
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(g_parent_handle);
     ctx_coro_destroy(g_parent_handle);
+    g_steps_after_destroy = (int)ctx_test_get_stats().steps;
     g_parent_handle = NULL;
 
     mark('Q');
@@ -128,6 +136,8 @@ int main(void)
     g_child_after_await = 0;
     g_child_after_clean = 0;
     g_parent_handle = NULL;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
     g_trace_len = 0;
     g_trace[0] = '\0';
 
@@ -146,6 +156,7 @@ int main(void)
     CHECK(g_parent_after_clean == 0);
     CHECK(g_child_after_await == 0);
     CHECK(g_child_after_clean == 0);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 2);
     CHECK(s.now == 4);
     CHECK(s.live_dynamic == 0);
     CHECK(s.live_static == 0);

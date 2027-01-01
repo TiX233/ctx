@@ -2,14 +2,15 @@
  * 23_clean_static_child_completed.c - destroy a static _await_static child
  * AFTER that child has completed, while its dynamic parent is still alive.
  *
- * At the destroy point the static child's `father` still points at the parent,
- * but the parent has already resumed from `_await_static` and set
+ * At the pause/destroy point the static child's `father` still points at the
+ * parent, but the parent has already resumed from `_await_static` and set
  * `parent->son = NULL`. The link is therefore non-reciprocal/stale:
- *   - ctx_coro_destroy(&child) must treat the child as the effective root and
- *     must NOT follow the stale father link (which would destroy the still
- *     running parent);
- *   - the completed child's clean must not run again; the static object/frame
- *     stays intact; its task-table record is removed;
+ *   - ctx_coro_pause(&child) and ctx_coro_destroy(&child) must both treat the
+ *     child as the effective root and must NOT follow the stale father link
+ *     (which would pause or destroy the still running parent);
+ *   - the completed child's low clean bits are 0, so its cleanup callback is
+ *     skipped (no high bit, no cleanup step); the static object/frame stays
+ *     intact; its task-table record is removed;
  *   - child->father/son links are cleared so the static object no longer points
  *     at a later-freed parent;
  *   - the parent then resumes its own await delay, runs its clean normally and
@@ -39,6 +40,8 @@ static int g_parent_clean;
 static int g_child_clean;
 static int g_child_completed;
 static int g_driver_destroyed;
+static int g_steps_before_destroy;
+static int g_steps_after_destroy;
 
 _async int child_task(int v)
 {
@@ -77,7 +80,10 @@ _async void parent_task(int id)
 _async void driver(int wait_ticks)
 {
     _await delay_ticks(wait_ticks);
-    ctx_coro_destroy(&g_static_child); /* must not follow stale father link */
+    g_steps_before_destroy = (int)ctx_test_get_stats().steps;
+    ctx_coro_pause(&g_static_child);   /* must not follow stale father link */
+    ctx_coro_destroy(&g_static_child); /* effective root = child; skips callback */
+    g_steps_after_destroy = (int)ctx_test_get_stats().steps;
     g_driver_destroyed = 1;
     return;
 }
@@ -99,6 +105,8 @@ int main(void)
     g_child_clean = 0;
     g_child_completed = 0;
     g_driver_destroyed = 0;
+    g_steps_before_destroy = 0;
+    g_steps_after_destroy = 0;
 
     frame_before = g_static_child.prv_data;
     CHECK(frame_before != NULL);
@@ -117,6 +125,7 @@ int main(void)
     CHECK(g_parent_clean == 1);
     CHECK(g_child_clean == 1); /* only the normal completion clean; not rerun */
     CHECK(g_driver_destroyed == 1);
+    CHECK(g_steps_after_destroy - g_steps_before_destroy == 0); /* callback skipped */
     CHECK(g_static_child.prv_data == frame_before);
     CHECK(g_static_child.father == NULL);
     CHECK(g_static_child.son == NULL);

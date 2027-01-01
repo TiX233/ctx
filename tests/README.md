@@ -31,7 +31,7 @@ python tests/test_co_trans_examples.py -v     # 仓库 examples 副本翻译/结
 - `CO_TRANS_FUZZ_SEED`：基础 seed，默认 0；用例使用 base、base+1、…。
 - `CO_TRANS_FUZZ_KEEP=1`：连通过的工作区也保留（默认仅失败时保留并打印路径）。
 
-本机最近一次结果（Windows、Python 3.10.6、gcc 8.1.0 MinGW-w64；**task-21 最终冻结快照 `ctx/co_trans.py` 9002 行 / 391811 bytes / sha256 `FE2D47349C68104A…`，`ctx/coro_build.py` 289 行 / 9886 bytes / sha256 `EDC8ABC3414CED34…`**）：新门禁 **425 项测试（424 通过，1 项 Windows 平台限制性跳过）**；其中原有单元/诊断 213 项（含失败毒化 API 9 项）、clean 单元/诊断/状态机/生成/编译 91 项（含 clean 毒化 3 项）、CLI 44+1 skip（含单文件/批量毒化、check/quiet、读/冲突/I/O 不毒化、提交回滚）、编译运行层 50 项（24 个 fixture × -O0/-O2 + 2 项 `--line` 对照，含 clean 夹具 15–24）、真实 ltx 层 4 项（既有 smoke ×2 + clean smoke ×2）、随机差分 11 项测试（默认 50 个 seed 全部通过，累计 250 个 seed 验证）、示例回归 11 项（含 coro_build 毒化重试/恢复 2 项）；全仓库测试（含旧脚本遗留 4 项）共 **429 项（428 通过，1 项跳过）**。最终日志见 `works/dev-unit/*_task22_final.txt`。`--line`/跳过原因等以实际输出为准。
+本机最近一次结果（Windows、Python 3.10.6、gcc 8.1.0 MinGW-w64；**Round 3 最终冻结快照：`ctx/co_trans.py` 9032 行 / 394835 bytes / sha256 `1C6D0BF7F0CD5C41…`，模板 337 行 / 15160 bytes / sha256 `7D90CCDD9227BF75…`，`ctx/ctx.c` 676 行 / 25271 bytes / `2201ACAE67E7132D…`，`ctx/ctx.h` 148 行 / 8549 bytes / `B117097A…`，`ctx/coro_build.py` 289 行 / 9886 bytes / `EDC8ABC3414CED34…`**）：新门禁 **428 项测试（427 通过，1 项 Windows 平台限制性跳过）**；其中原有单元/诊断 213 项（含失败毒化 API 9 项）、clean 单元/诊断/状态机/生成/编译 93 项（含 clean 毒化 3 项与 Round 3 无 prologue/结尾注释/结束复位 2 项）、CLI 44+1 skip（含单文件/批量毒化、check/quiet、读/冲突/I/O 不毒化、提交回滚）、编译运行层 50 项（24 个 fixture × -O0/-O2 + 2 项 `--line` 对照，含 clean 夹具 15–24；destroy 前先 pause、低 15 位为 0 跳过 callback）、真实 ltx 层 5 项（既有 smoke ×2 + clean smoke ×2 + 多核 `CORE_NUM=2` destroy 编译链接/`#warning` ×1）、随机差分 11 项测试（默认 50 个 seed 全部通过，累计 250 个 seed 验证）、示例回归 11 项（含 coro_build 毒化重试/恢复 2 项与 clean 示例 Round 3 结构）；全仓库测试（含旧脚本遗留 4 项）共 **432 项（431 通过，1 项跳过）**。最终日志见 `works/dev-unit-r3/*_final.txt` 与 `works/dev-r3/full_suite_r3_final.log`。`--line`/跳过原因等以实际输出为准。
 
 CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windows 环境运行全部。无编译器时 skip 不构成编译验证。
 
@@ -52,9 +52,10 @@ CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windo
 - **翻译失败毒化 API**：`POISON_MARKER` 公开常量；`translate_file`/`process` 默认失败毒化并抛原始 `TranslationError`、`check=True` 只读；读取/解码错误不毒化不删除；成功重译替换毒化；`translate_source` 纯函数不写；`main` 单文件失败/`--check`/`--quiet` 行为。
 
 ### 2.1.1 任务安全取消单元/编译（`test_co_trans_clean_unit.py`）
-91 项，覆盖：
+93 项，覆盖：
 - `_scope/_clean` 配对/保留字/无花括号控制体/位置限制与 E3012–E3015；
 - CleanScopeInfo id/path/label/parent/has_suspend/forced_promoted，prologue case→自身 label、正常/取消 clean 末尾、无挂起 scope 不参与取消状态机、wrapper/结束复位、metadata/`--explain`；
+- **Round 3 clean 状态优化**：仅含 `has_suspend=true` scope 的函数保留 high-bit/switch prologue；无 scope 或仅无挂起 scope 的函数 callback **完全不生成 clean 头、不引用 `ctx_clean_num`**（wrapper 仍初始化 `ctx_clean_num=0`）；callback 正常结束的 `ctx_clean_num=0` 改为**注释行**（无有效 store），正常 clean 出口/早退内联仍恢复正确状态；无挂起函数的 return/break 早退不写 `ctx_clean_num`；并静态验证 destroy 低 15 位为 0 跳过 callback 的生成物前提（非取消函数 callback 无 clean 状态、可跳过）；
 - 早退 finally（return/跨 scope break/continue/离开 scope 的 goto）、goto 进入 scope 与 switch/case 跨 clean 层拒绝、跨 scope break/continue 的生成 goto 标签及位置；
 - clean 读取外层局部强制提升、clean 内部局部不提升、`_var_local` E3007、数组初始化 E3011、clean/源宏局部可见性 E3006/E3007、无挂起 scope 不强制；
 - clean 内本地 switch/循环与控制流限制、注释保留/内联副本不重复注释、严格参数编译（含 `-O2`）。
@@ -84,6 +85,13 @@ CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windo
 
 覆盖场景（见 `fixtures/01..24`）：参数/返回值/结构体/指针、await 接收者与丢弃、for/while/do/continue/break/return、switch fallthrough、goto/label、`_await_static` 复用、多根任务、自定义 retval/no-free（含忽略返回值时的状态清理）、标识符保护、数组/地址逃逸、`_var_local` 安全模式、`--line`、`wait_topic` 成功/超时、`static async` 内部链接与原函数引用；clean 夹具 15–24 覆盖正常嵌套/顺序 scope、父子链与静态子链取消、早退 finally、clean 变量强制提升、无 scope 取消、READY 父+已完成子对象、wait_topic 摘除、静态生命周期/stale father、topic peer destroy。
 
+**Round 3 destroy/pause 分离与多核 destroy（runtime-harness 范围，`test_co_trans_compile.py` / `test_co_trans_real_ltx.py` / fixtures）**：
+- destroy 前**必须**先 `ctx_coro_pause`；`ctx_coro_pause` 暂停整条有效任务链（含 READY 父 + 已完成子），保留 `topic_wait_for` 供 resume 重新订阅；
+- `ctx_coro_destroy` 不再摘 ready 队列/定时器/topic 订阅（仅负责沿链清理 active scope、断开父子链接、释放对象）；调用 callback 前检查 `ctx_clean_num & 0x7FFF`，为 0（无 scope/仅无挂起 scope/已清理）则**跳过 callback**，非 0 才置 high bit 并调用；
+- test runtime 强制 destroy 前必须 PAUSED（未 pause 计错误、不释放），`stats.steps` 只统计实际 cleanup callback；未启动/重复 destroy 的静态对象仍安全 no-op；
+- 多核（`CORE_NUM=2`）`ctx_coro_destroy` 为实验性实现，带 `#warning`，要求先 pause 并等待运行中 callback 退出，测试保证可编译/链接（允许该 warning）；单核/多核 destroy 行为一致；
+- 翻译器侧配套结构断言（本文件 2.1.1）：非取消函数无 clean prologue/无 `ctx_clean_num` 引用，destroy 在 clean 低 15 位为 0 时可安全跳过其 callback；callback 结尾无有效 `ctx_clean_num=0` store（仅注释）。
+
 **新增 fixture**：在 `tests/fixtures/` 放自包含 `.c`（可选子目录放可选层，不被主类自动收集）；顶部 `#include "ctx_test_runtime.h"`；在所需 typedef/宏/辅助函数之后、首个 `_async` 之前 include 自己的 `.c.coro.h`；末尾 include `.c.coro`；提供 `main`，成功时退出 0 并输出 `PASS <stem>`。测试自动发现顶层 fixture。若新增依赖外部类型的 fixture，应确保运行时头已定义所需类型或在 fixture 中提前定义。
 
 ### 2.4 随机差分（`test_co_trans_property.py` + `tests/support/program_gen.py`）
@@ -94,10 +102,10 @@ CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windo
 两者 stdout 与退出码必须逐字节/完全一致。失败时打印 seed、保留工作区路径和源文件，可直接复现。生成器有针对覆盖率的自测（固定 seed 分布、特性覆盖）。
 
 ### 2.5 示例回归（`test_co_trans_examples.py`）
-把 `examples/events_cmake_win/main.c`、`examples/mutex_cmake_win/main.c`、`examples/clean_cmake_win/main.c` 和 Keil `app_btn.c`/`app_led_blink.c` 复制到临时目录翻译，不覆盖仓库现有 `.coro`、不运行无限调度器；校验翻译成功、无活动异步关键字残留、关键结构；在工具允许时对 events/mutex/clean 做编译-only 检查（clean 检查注册/取消 case 映射、`ctx_clean_num` 状态、宏数量与 wrapper 初始化）；`coro_build.py` 集成测试覆盖 poison marker 强制重试（即使源/翻译器不比毒化输出新）、坏源再次毒化 exit 1、修复源后重试成功恢复，`--quiet` 下仍打印 `[gen ]`/`[err ]`。共 11 项。
+把 `examples/events_cmake_win/main.c`、`examples/mutex_cmake_win/main.c`、`examples/clean_cmake_win/main.c` 和 Keil `app_btn.c`/`app_led_blink.c` 复制到临时目录翻译，不覆盖仓库现有 `.coro`、不运行无限调度器；校验翻译成功、无活动异步关键字残留、关键结构；在工具允许时对 events/mutex/clean 做编译-only 检查（clean 检查注册/取消 case 映射、`data_send`/`task_normal` 保留 prologue、无 scope 的 `task_destoryer` 无 prologue 且 callback 不引用 `ctx_clean_num`、wrapper 初始化、结尾仅注释复位、宏数量）；`coro_build.py` 集成测试覆盖 poison marker 强制重试（即使源/翻译器不比毒化输出新）、坏源再次毒化 exit 1、修复源后重试成功恢复，`--quiet` 下仍打印 `[gen ]`/`[err ]`。共 11 项。
 
 ### 2.6 真实 ltx 集成（`test_co_trans_real_ltx.py` + `tests/fixtures/real_ltx/smoke.c` + `clean_smoke.c`）
-可选层：用真实 `examples/ltx/ltx.c` + `ctx/ctx.c` + 测试专用虚拟时钟配置编译运行，在 `-O0`/`-O2` 下断言既有 smoke 的 15 个事件轨迹与 tick=22，以及 clean smoke 的 6 个 phase（正常嵌套 scope、动态父子链嵌套取消、无 scope 取消、wait_topic 摘除、READY 父+已完成子销毁与队列复用、静态 `_await_static` 子句柄取消）；clean 驱动在 destroy 前后直接检查 ltx 单核 topic 队列/闹钟链与任务链接。缺少必要依赖时清晰 skip。核心库历史 `unused-parameter` 告警仅在编译真实库文件时按文件放宽；生成代码与 fixture 仍使用严格告警。共 4 项。
+可选层：用真实 `examples/ltx/ltx.c` + `ctx/ctx.c` + 测试专用虚拟时钟配置编译运行，在 `-O0`/`-O2` 下断言既有 smoke 的 15 个事件轨迹与 tick=22，以及 clean smoke 的 6 个 phase（正常嵌套 scope、动态父子链嵌套取消、无 scope 取消、wait_topic 摘除、READY 父+已完成子销毁与队列复用、静态 `_await_static` 子句柄取消）。Round 3 起所有 destroy 前必须先 `ctx_coro_pause`：pause 覆盖整条有效链（READY 父 + 已完成子）、摘除单核 topic 队列/闹钟订阅；destroy 不再做队列/订阅摘除，仅在 clean 低 15 位非 0 时置 high bit 调用 cleanup callback（无 scope/仅无挂起 scope 或已清理则跳过），随后断链/释放；clean 驱动在 pause/destroy 前后检查任务链接与队列/告警状态。新增 `RealLtxMulticoreDestroyLinkTests.test_multicore_ctx_destroy_compiles_links_and_warns`：`CORE_NUM=2` 下编译/链接 `ctx.c` 与 destroy 符号，接受实验性 `#warning`。缺少必要依赖时清晰 skip；核心库历史 `unused-parameter` 告警仅在编译真实库文件时按文件放宽，生成代码与 fixture 仍使用严格告警。共 **5 项**。
 
 ### 2.7 旧测试与历史资产
 - 旧 `test_translator_regressions.py` 仍测试旧 `coro_translater.py`，不覆盖新翻译器。
@@ -109,8 +117,8 @@ CI 建议：至少有 Python 的环境运行单元/CLI；有 gcc 的 Linux/Windo
 ## 3. 已知限制与测试边界
 - 测试不能替代形式化正确性证明；覆盖受支持子集限制。宏展开/头文件 typedef 等边界见安全文档。
 - 明确不在安全保证内的边界（详见安全文档）：宏不展开；头文件宏与 typedef 不可见；头文件 typedef 的 `T (x);`/`T (x), y;`/`T (*p);` 与函数调用/逗号/乘法存在天然歧义；`##` 合成局部变量名、包装 `offsetof` 的宏、头文件 `assert`/日志宏的 stringize 等可能产生静默差异；`a * b;` 声明/表达式歧义。编写 async 代码时应避开这些写法。
-- 真实 ltx/ctx 多核、中断与平台适配不由独立运行时覆盖；真实 ltx 层是单核/单线程虚拟时钟集成，其余平台冒烟需在目标工程验证。
+- 真实 ltx/ctx 多核运行调度、中断与平台适配不由独立运行时覆盖；真实 ltx 层是单核/单线程虚拟时钟集成，多核 `ctx_coro_destroy` 仅验证 `CORE_NUM=2` 编译/链接与 `#warning`（实验性，需先 pause 并等待 callback 退出），其余平台冒烟需在目标工程验证。
 - 随机生成器只生成支持子集；不能替代负向拒绝测试。
 - 无 C 编译器时 compile/real_ltx/property 测试会 skip；这不是完整验证。
 - 栈 poison 依赖编译器/平台栈布局，是暴露漏提升的强辅助手段，不是形式化保证；静态 plan/活跃性测试和独立审查同样重要。
-- clean/取消的运行时边界（异步资源获取到进入 `_scope` 之间的 ready 窗口、正在派发话题中销毁其他订阅者、多核 `ctx_coro_destroy` 未实现、旧翻译产物不响应取消等）见 [docs/任务安全取消_实现说明.md](../docs/任务安全取消_实现说明.md) 第 4 节；独立运行时不等价模拟真实 ltx subscriber 回调派发，因此同 topic 派发中销毁 peer 的限制无法由 fixture 24 完全复现。
+- clean/取消的运行时边界（异步资源获取到进入 `_scope` 之间的 ready 窗口、正在派发话题中销毁其他订阅者、多核 `ctx_coro_destroy` 为实验性实现且多核运行调度未在独立运行时覆盖、更早的 pre-clean 旧翻译产物不响应取消等）见 [docs/任务安全取消_实现说明.md](../docs/任务安全取消_实现说明.md) 第 4 节；独立运行时不等价模拟真实 ltx subscriber 回调派发，因此同 topic 派发中销毁 peer 的限制无法由 fixture 24 完全复现。
