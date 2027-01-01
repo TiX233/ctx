@@ -15,25 +15,37 @@ uint8_t ctx_mutex_take(struct ctx_mutex_stu *mutex, TickType_t time_out){
 }
 
 void ctx_mutex_give(struct ctx_mutex_stu *mutex){
-    // _LTX_IRQ_DISABLE();
-    mutex->flag_is_locked = 0;
-    // _LTX_IRQ_ENABLE();
 
-    #if 0
+    #if 1
     // 弹出第一个等待锁的任务
-    struct ltx_Topic_subscriber_stu *first_sub = mutex->topic_list.subscriber_head.next;
-    struct coro_stu *pCo;
-    if(first_sub != NULL){
-        pCo = container_of(first_sub, struct coro_stu, subscriber_topic);
+    if(mutex->topic_list.subscriber_head.next != NULL){
+        struct ltx_Topic_subscriber_stu *first_sub = &mutex->topic_list.subscriber_head;
+
+        // ltx v3 订阅者是先来先到，而 v4 的订阅者是后来先到，所以只能 O(n) 了
+        // 不过应该不会同时有几千几万个任务抢互斥锁吧。。。最多三两个吧，影响应该不大，甚至可能还更快。。
+        while(first_sub->next != NULL){
+            first_sub = first_sub->next;
+        }
+
+        struct coro_stu *pCo = container_of(first_sub, struct coro_stu, subscriber_topic);
         // 从等待队列中弹出
-        ltx_Topic_unsubscribe(first_sub);
+        first_sub->prev->next = NULL;
+        first_sub->prev = NULL;
+
         // 进入就绪队列
         pCo->topic_wait_for = &mutex->topic;
-        ltx_Topic_subscribe(&mutex->topic, first_sub);
         
+        ltx_Alarm_remove(&pCo->alarm_next_run);
+
+        ltx_Topic_subscribe(&mutex->topic, first_sub);
+
         // 唤醒正在等待锁的第一个任务
         ltx_Topic_publish(&mutex->topic);
+    }else {
+        mutex->flag_is_locked = 0;
     }
+    // 唤醒自己
+    // ltx_Topic_publish(&(father->alarm_next_run.topic));
     #endif
 }
 

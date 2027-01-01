@@ -1,8 +1,8 @@
 /**
  * @file ctx.h
  * @author realTiX
- * @brief c 无栈协程管理器，需要搭配 co_trans.py（或旧版 coro_translater.py）做源到源翻译使用，目前暂时与 ltx 调度器紧耦合
- * @version 0.12
+ * @brief c 无栈协程管理器，需要搭配 co_trans.py 做源到源翻译使用，目前暂时与 ltx 调度器紧耦合
+ * @version 2.0
  * @date 2026-06-28 (0.1, 初步完成设计)
  *       2026-06-29 (0.2, 补充内存分配的判断；修复 delay 用错对象的 bug)
  *       2026-06-30 (0.3, 启动调度器管理的协程可以动态创建了；增加对整条异步任务链的启停管理)
@@ -17,7 +17,10 @@
  *       2026-09-08 (0.11, 修复多核下额外的持有自旋锁导致死锁)
  *       2026-09-10 (0.12, 适配 ltx 删除话题标志位)
  * 
- * @copyright Copyright (c) 2026, realTiX
+ *       2027-01-01 (2.0, 新增 scope clean 关键字，用于任务安全取消资源清理；
+ *                          增加任务销毁 api)
+ * 
+ * @copyright Copyright (c) 2026-2027, realTiX
  * @license Apache-2.0
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -27,12 +30,17 @@
 
 #include "ctx_config.h"
 
+// 异步关键字
 #define _async
 #define _await
 #define _yield()
 
 // 已经静态创建好了 co 对象的话可以使用这个进行静态 await
 #define _await_static(obj_ptr)
+
+// 资源析构关键字，成对使用
+#define _scope      do
+#define _clean      while(0);
 
 // 用于手动标记变量生命周期的关键字
 // co_trans.py 会用 CFG 活跃性与地址逃逸分析自动判断变量是否提升到协程帧
@@ -56,7 +64,8 @@
 // 协程对象
 // 也许应该叫协程控制块（CCB 说是
 struct coro_stu {
-    uint32_t step;
+    uint16_t step;
+    uint16_t ctx_clean_num;
     #if (ltx_cfg_CORE_NUM > 1)
     uint32_t flag_is_paused;                                // 多核下任务可能在运行期间被其它任务暂停，然后又被自己恢复，所以增加标志位
     #endif
@@ -64,13 +73,15 @@ struct coro_stu {
 
     uint8_t (*callback)(struct coro_stu *co);               // 自定义回调
 
+    struct coro_stu *father;
+    struct coro_stu *son;
+
+    // 感觉这些东西都该丢到协程帧里面根据实际情况判断是否需要创建
     struct ltx_Topic_stu *topic_wait_for;                   // 某一步骤所等待事件的话题指针
     struct ltx_Topic_subscriber_stu subscriber_topic;       // 管理协程等待事件的订阅者
     struct ltx_Alarm_stu alarm_next_run;                    // 管理协程下次运行/超时时间的闹钟
     struct ltx_Topic_subscriber_stu subscriber_alarm;       // 管理协程闹钟事件的订阅者
 
-    struct coro_stu *father;
-    struct coro_stu *son;
     // 似乎更应该叫协程帧
     void *prv_data;                                         // 私有数据，包含参数、需要保存的局部变量以及返回值
 };

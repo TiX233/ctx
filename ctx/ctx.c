@@ -304,6 +304,10 @@ void ctx_coro_wake(struct coro_stu *co, TickType_t ticks){
 #if (ltx_cfg_CORE_NUM == 1)
 // 暂停 某协程任务 的执行，会遍历整条调用链，暂停最终的子协程
 void ctx_coro_pause(struct coro_stu *co){
+    if(co == NULL){
+        return ;
+    }
+    
     while(co->son != NULL){
         co = co->son;
     }
@@ -334,6 +338,43 @@ void ctx_coro_resume(struct coro_stu *co, TickType_t ticks){
         ltx_Topic_subscribe(co->topic_wait_for, &(co->subscriber_topic));
     }
 }
+
+// 销毁 某协程任务链，会暂停任务并由内而外逆序调用 _clean 块
+void ctx_coro_destroy(struct coro_stu *co){
+    if(co == NULL){
+        return ;
+    }
+
+    // 暂停
+    while(co->son != NULL){
+        co = co->son;
+    }
+    ltx_Alarm_remove(&(co->alarm_next_run));
+    
+    if(co->topic_wait_for != NULL){
+        ltx_Topic_unsubscribe(&(co->subscriber_topic));
+    }
+
+    // 逆序调用所有协程，同步执行
+    while(co->father != NULL){
+        // 调用清理块
+        co->ctx_clean_num |= 0x8000;
+        co->callback(co);
+
+        co = co->father;
+        // free 子协程对象
+        ctx_mem_data_free(co->son->prv_data);
+        ctx_mem_free(co->son);
+    }
+    // 调用清理块
+    co->ctx_clean_num |= 0x8000;
+    co->callback(co);
+
+    // free 协程对象
+    ctx_mem_data_free(co->prv_data);
+    ctx_mem_free(co);
+}
+
 #else
 // 暂停 某协程任务 的执行，会遍历整条调用链，暂停最终的子协程
 void ctx_coro_pause(struct coro_stu *co){

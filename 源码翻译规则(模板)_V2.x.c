@@ -89,6 +89,19 @@ void xxx(void){
 uint8_t _cocb_函数名(struct coro_stu *co){
     struct _coval_函数名 *_prv_data = (struct _coval_函数名 *)co->prv_data;
 
+    if(co->clean & 0x8000){ // 外界要求清理
+        switch(co->clean & 0x7FFF){
+            // 翻译脚本根据实际情况生成跳转
+            case 1: goto _colabel_clean_1;
+            case 2: goto _colabel_clean_1_1;
+            case 3: goto _colabel_clean_1_2;
+            case 4: goto _colabel_clean_2_1;
+            case 5: goto _colabel_clean_2;
+            // 未在 _scope 块内则直接退出
+            default: return 0;
+        }
+    }
+
     switch(co->step){
         // xxx 由 1 起
         /* BEGIN: 根据实际情况生成跳转标签 */
@@ -142,6 +155,57 @@ _colabel_下一步骤编号:
     return 0; // 出让
 _colabel_下一步骤编号:
     /* END: 检测到 _yield 关键字，替换 */
+
+    _scope {
+        /* BEGIN: _scope 块起始 */
+        // 起始处插入 clean 编号
+        co->clean = 1;
+        /* END: _scope 块起始 */
+        
+        _scope {
+            /* BEGIN: _scope 块起始 */
+            // 起始处插入 clean 编号
+            co->clean = 2;
+            /* END: _scope 块起始 */
+            
+            用户代码();
+
+        } _clean {
+            /* BEGIN: _clean 块起始 */
+            // _clean 块起始插入 lable
+            _colabel_clean_1_1:
+            /* END: _clean 块起始 */
+
+            用户代码();
+
+            /* BEGIN: _clean 块结尾 */
+            // _clean 块结尾插入 goto
+            // 跳到外层 _clean 块
+            if(co->clean & 0x8000) goto lable_clean_1;
+            else co->clean = 1; // 设置为父 _scope 块 clean 编号
+            /* END: _clean 块结尾 */
+        }
+
+        用户其它代码();
+
+    } _clean {
+        /* BEGIN: _clean 块起始 */
+        // _clean 块起始插入 lable
+        _colabel_clean_1:
+        /* END: _clean 块起始 */
+
+        用户代码();
+
+        /* BEGIN: _clean 块结尾 */
+        // _clean 块结尾插入 goto
+        // 跳到外层 _clean 块
+        if(co->clean & 0x8000){
+            co->clean = 0x8000;
+            return 0;
+        }
+        else co->clean = 0; // 设置为父 _scope 块 clean 编号
+        /* END: _clean 块结尾 */
+    }
 
     /* 如果本函数是 void 类型：*/
     /* BEGIN: 检测到用户 return，替换 */
@@ -204,6 +268,7 @@ struct coro_stu* _co_函数名(struct coro_stu *father, struct coro_stu *co, 函
 
     // 运行/启动该任务
     co->step = 0;
+    co->ctx_clean_num = 0;
     co->something = 0;
     #if (ltx_cfg_CORE_NUM > 1)
     co->flag_is_paused = 0;

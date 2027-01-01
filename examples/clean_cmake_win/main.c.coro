@@ -1,0 +1,275 @@
+#include "main.c.coro.h"
+
+/**
+ * 识别到 _async 关键字
+ * 函数名称: task_wait_events
+ * 返回类型: void
+ * 起始行号: 19
+ * 终止行号: 35
+ * 
+ * 参数: 
+ *       int task_id
+ *       uint32_t events_wait_for
+ *       TickType_t time_out
+ *       ctx_events_type_e and_or
+ * 
+ * 需要提升的局部变量: 
+ *       (无)
+ * 
+ * 挂起点: 
+ *       step 1: await ctx_wait_events @ line 22 receiver=events_get
+ */
+
+uint8_t _cocb_task_wait_events(struct coro_stu *co) {
+    struct _coval_task_wait_events *_ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
+
+    switch(co->step){
+        case 1: goto _ctxgen_label_task_wait_events_1;
+    }
+
+    printf("Task %d start, wait for 0x%08X(%s) in %d ticks.\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for, _ctxgen_priv->and_or?"AND":"OR", _ctxgen_priv->time_out);
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 1;
+    _co_ctx_wait_events(co, NULL, &events_test, _ctxgen_priv->time_out, _ctxgen_priv->events_wait_for, _ctxgen_priv->and_or);
+    return 0; // 出让
+_ctxgen_label_task_wait_events_1: ;
+    #ifndef __ctx_customize_retval_ctx_wait_events
+    uint32_t events_get = ((struct _coval_ctx_wait_events *)(co->son->prv_data))->_coretval_;
+    #else
+    uint32_t events_get = __ctx_customize_retval_ctx_wait_events(co);
+    #endif
+    #ifndef __ctx_customize_no_free_ctx_wait_events
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    if (ctx_Events_is_timeout(events_get)) {
+        // 超时
+        if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
+            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
+        } else {
+            printf("Task %d wait events timeout, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
+        }
+    } else {
+        if (_ctxgen_priv->and_or == CTX_EVENTS_TYPE_OR) {
+            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, events_get);
+        } else {
+            printf("Task %d wait events Okay, get events: 0x%08X\n", _ctxgen_priv->task_id, _ctxgen_priv->events_wait_for & (~events_get));
+        }
+    }
+    // co->step = 0; // 复位状态机
+    if(co->father == NULL){ // 没有父协程则自己 free 自己
+        ctx_mem_data_free(co->prv_data);
+        ctx_mem_free(co);
+        return 1;
+    }else {
+        // 唤醒父协程
+        ctx_coro_wake(co->father, 0); // 0 代表 0 tick 后唤醒
+        return 0;
+    }
+}
+
+struct coro_stu* _co_task_wait_events(struct coro_stu *father, struct coro_stu *co, int task_id, uint32_t events_wait_for, TickType_t time_out, ctx_events_type_e and_or) {
+    struct _coval_task_wait_events *_ctxgen_priv;
+
+    // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
+    if(co == NULL){
+        // 动态分配
+        co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
+        if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+        co->prv_data = (struct _coval_task_wait_events *)ctx_mem_data_alloc(sizeof(struct _coval_task_wait_events));
+        if(co->prv_data == NULL){
+            // free 对象
+            ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+    }
+    _ctxgen_priv = (struct _coval_task_wait_events *)co->prv_data;
+
+    // 初始化协程对象
+    co->father = father;
+    // 配置状态机回调
+    ctx_coro_init(co, _cocb_task_wait_events);
+
+    /* BEGIN: 根据实际情况生成不同的初始化参数变量内容 */
+    _ctxgen_priv->task_id = task_id;
+    _ctxgen_priv->events_wait_for = events_wait_for;
+    _ctxgen_priv->time_out = time_out;
+    _ctxgen_priv->and_or = and_or;
+    /* END: 根据实际情况生成不同的初始化参数和局部变量内容 */
+
+    // 运行/启动该任务
+    co->step = 0;
+    co->something = 0;
+    #if (ltx_cfg_CORE_NUM > 1)
+    co->flag_is_paused = 0;
+    #endif
+    if(father != NULL){
+        #if (ltx_cfg_CORE_NUM == 1)
+        father->son = co;
+        // 如果是 _async 函数使用 _await/_await_static 调用，那么就地运行到出让点，不必等调度器调度，减少调度切换次数
+        _cocb_task_wait_events(co);
+        #else
+        _LTX_CRITICAL_INTO();
+        father->son = co;
+        // 如果是被另一颗核心暂停，那么不启动子协程。
+        if(father->flag_is_paused){
+            father->flag_is_paused = 0;
+            _LTX_CRITICAL_OUTO();
+            return co;
+        }
+        _LTX_CRITICAL_OUTO();
+
+        _cocb_task_wait_events(co);
+        #endif
+    }else {
+        // 如果是非 _async 函数调用 _start_async 创建异步任务，那么不立即执行内容，而是等调度器调度，利于业务启停控制
+        ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒，也就是告诉调度器尽快唤醒
+    }
+
+    return co;
+}
+
+/**
+ * 识别到 _async 关键字
+ * 函数名称: task_events_publisher
+ * 返回类型: void
+ * 起始行号: 38
+ * 终止行号: 48
+ * 
+ * 参数: 
+ *       (无)
+ * 
+ * 需要提升的局部变量: 
+ *       (无)
+ * 
+ * 挂起点: 
+ *       step 1: await delay_ticks @ line 40 receiver=(无接收者)
+ *       step 2: await delay_ticks @ line 45 receiver=(无接收者)
+ */
+
+uint8_t _cocb_task_events_publisher(struct coro_stu *co) {
+    struct _coval_task_events_publisher *_ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
+    (void)_ctxgen_priv;
+
+    switch(co->step){
+        case 1: goto _ctxgen_label_task_events_publisher_1;
+        case 2: goto _ctxgen_label_task_events_publisher_2;
+    }
+
+    // 两秒后发布 0b0001
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 1;
+    _co_delay_ticks(co, NULL, 2000);
+    return 0; // 出让
+_ctxgen_label_task_events_publisher_1: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
+    #ifndef __ctx_customize_no_free_delay_ticks
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    printf("    publish 0b0001\n");
+    ctx_Events_publish(&events_test, 0x0001);
+    // 再过两秒发布 0b0110
+    /* BEGIN: 检测到 _await 关键字，替换 */
+    co->step = 2;
+    _co_delay_ticks(co, NULL, 2000);
+    return 0; // 出让
+_ctxgen_label_task_events_publisher_2: ;
+    #ifdef __ctx_customize_retval_delay_ticks
+    (void)__ctx_customize_retval_delay_ticks(co);
+    #endif
+    #ifndef __ctx_customize_no_free_delay_ticks
+    // free 子协程对象
+    ctx_mem_data_free(co->son->prv_data);
+    ctx_mem_free(co->son);
+    #endif
+    co->son = NULL;
+    /* END: 检测到 _await 关键字，替换 */
+    printf("    publish 0b0110\n");
+    ctx_Events_publish(&events_test, 0x0006);
+    // co->step = 0; // 复位状态机
+    if(co->father == NULL){ // 没有父协程则自己 free 自己
+        ctx_mem_data_free(co->prv_data);
+        ctx_mem_free(co);
+        return 1;
+    }else {
+        // 唤醒父协程
+        ctx_coro_wake(co->father, 0); // 0 代表 0 tick 后唤醒
+        return 0;
+    }
+}
+
+struct coro_stu* _co_task_events_publisher(struct coro_stu *father, struct coro_stu *co) {
+    struct _coval_task_events_publisher *_ctxgen_priv;
+
+    // 如果传进来的对象是空，那么代表外界期望动态创建这个协程的对象
+    if(co == NULL){
+        // 动态分配
+        co = (struct coro_stu *)ctx_mem_alloc(sizeof(struct coro_stu));
+        if(co == NULL){
+            // ctx_mem_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+        co->prv_data = (struct _coval_task_events_publisher *)ctx_mem_data_alloc(sizeof(struct _coval_task_events_publisher));
+        if(co->prv_data == NULL){
+            // free 对象
+            ctx_mem_free(co);
+            // ctx_mem_data_alloc 函数内部会发布错误事件，不在这里重复处理
+            return NULL;
+        }
+    }
+    _ctxgen_priv = (struct _coval_task_events_publisher *)co->prv_data;
+    (void)_ctxgen_priv;
+
+    // 初始化协程对象
+    co->father = father;
+    // 配置状态机回调
+    ctx_coro_init(co, _cocb_task_events_publisher);
+
+    /* BEGIN: 根据实际情况生成不同的初始化参数变量内容 */
+    /* 无参数需要初始化 */
+    /* END: 根据实际情况生成不同的初始化参数和局部变量内容 */
+
+    // 运行/启动该任务
+    co->step = 0;
+    co->something = 0;
+    #if (ltx_cfg_CORE_NUM > 1)
+    co->flag_is_paused = 0;
+    #endif
+    if(father != NULL){
+        #if (ltx_cfg_CORE_NUM == 1)
+        father->son = co;
+        // 如果是 _async 函数使用 _await/_await_static 调用，那么就地运行到出让点，不必等调度器调度，减少调度切换次数
+        _cocb_task_events_publisher(co);
+        #else
+        _LTX_CRITICAL_INTO();
+        father->son = co;
+        // 如果是被另一颗核心暂停，那么不启动子协程。
+        if(father->flag_is_paused){
+            father->flag_is_paused = 0;
+            _LTX_CRITICAL_OUTO();
+            return co;
+        }
+        _LTX_CRITICAL_OUTO();
+
+        _cocb_task_events_publisher(co);
+        #endif
+    }else {
+        // 如果是非 _async 函数调用 _start_async 创建异步任务，那么不立即执行内容，而是等调度器调度，利于业务启停控制
+        ctx_coro_wake(co, 0); // 0 代表 0 tick 后唤醒，也就是告诉调度器尽快唤醒
+    }
+
+    return co;
+}
